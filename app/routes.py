@@ -7,7 +7,7 @@ from flask import Blueprint, Response, abort, current_app, jsonify, request
 from . import cache
 from .auth import require_api_key
 
-TIMELINE_KEY_PATTERN = re.compile(r"^[\w-]{1,128}$")
+TIMELINE_KEY_PATTERN = re.compile(r"[\w-]{1,128}")
 
 
 def _validate_iso_datetime(value: str, name: str) -> None:
@@ -26,7 +26,14 @@ def health():
         client = current_app.extensions["mt_client"]
         mt_ok = client.check_health()
         status = "ok" if mt_ok else "degraded"
-        return jsonify({"status": status, "manictime": mt_ok}), 200 if mt_ok else 503
+        body: dict = {"status": status, "manictime": mt_ok}
+        if mt_ok:
+            # Reason codes only; details stay in the logs (endpoint is public).
+            enabled, reason, _detail = current_app.extensions[
+                "proposed_tags"
+            ].write_status()
+            body["writes"] = {"enabled": enabled, "reason": reason}
+        return jsonify(body), 200 if mt_ok else 503
     return jsonify({"status": "ok"})
 
 
@@ -48,7 +55,7 @@ def timelines():
 @require_api_key
 @cache.cached(query_string=True)
 def activities(timeline_key: str):
-    if not TIMELINE_KEY_PATTERN.match(timeline_key):
+    if not TIMELINE_KEY_PATTERN.fullmatch(timeline_key):
         abort(400, description="Invalid timeline key")
     from_time = request.args.get("fromTime")
     to_time = request.args.get("toTime")

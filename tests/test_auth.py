@@ -16,3 +16,8 @@ def test_empty_api_key_returns_401(client):
 def test_health_without_api_key(client):
     response = client.get("/health")
     assert response.status_code == 200
+
+
+def test_non_ascii_api_key_returns_401(client):
+    response = client.get("/api/timelines", headers={"X-API-Key": "schlüssel-é"})
+    assert response.status_code == 401

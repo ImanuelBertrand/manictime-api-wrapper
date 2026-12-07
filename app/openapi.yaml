@@ -3,9 +3,12 @@ info:
   title: ManicTime API Wrapper
   version: "0.1.0"
   description: >
-    Read-only API wrapper around a ManicTime Server instance.
-    Exposes timeline, activity, tag, and screenshot data for
-    downstream consumption.
+    API wrapper around a ManicTime Server instance. Exposes timeline,
+    activity, tag, and screenshot data for downstream consumption.
+    The only write capability is proposed tags on the Tags timeline,
+    which require the propose key and are guarded server-side
+    (allowlist, no overlap within a clearance band, read-back with
+    rollback, quotas, append-only audit log with write intents).
 
 servers:
   - url: http://localhost:8000
@@ -20,6 +23,9 @@ components:
       type: apiKey
       in: header
       name: X-API-Key
+      description: >
+        API_KEY grants read access. PROPOSE_API_KEY grants read access and
+        the proposed-tags write endpoints.
 
   schemas:
     Error:
@@ -28,6 +34,121 @@ components:
         error:
           type: string
       required: [error]
+
+    ProposalError:
+      type: object
+      properties:
+        error:
+          type: string
+          enum:
+            - unauthorized
+            - role_forbidden
+            - writes_disabled
+            - invalid_request
+            - tag_not_allowed
+            - invalid_range
+            - reason_required
+            - idempotency_key_required
+            - idempotency_conflict
+            - not_found
+            - not_owned
+            - overlap
+            - day_quota
+            - upstream_error
+            - integrity_rollback
+            - integrity_failed
+            - rollback_failed
+            - audit_unavailable
+            - not_configured
+        detail:
+          type: string
+        conflicts:
+          type: array
+          items:
+            $ref: "#/components/schemas/TagActivity"
+        deleted:
+          type: array
+          description: Range delete only — proposals deleted before the error.
+          items:
+            $ref: "#/components/schemas/TagActivity"
+      required: [error, detail, conflicts]
+
+    TagActivity:
+      type: object
+      properties:
+        activityId:
+          type: string
+        tag:
+          type: string
+        start:
+          type: string
+          format: date-time
+          description: Correct UTC offset for MT_TZ (never the raw +00:00 label).
+        end:
+          type: string
+          format: date-time
+        auditId:
+          type: integer
+      required: [activityId, tag, start, end]
+
+    ProposalCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        client:
+          type: string
+          description: Exactly one allowlisted client name; the tag becomes <client>-proposed.
+          examples: [RidersDeal]
+        start:
+          type: string
+          format: date-time
+          description: >
+            ISO 8601 with UTC offset, whole minutes (non-zero seconds or
+            fractions are rejected with invalid_range).
+        end:
+          type: string
+          format: date-time
+          description: >
+            ISO 8601 with UTC offset, whole minutes; 1 min to
+            PROPOSED_MAX_MINUTES after start, at least PROPOSED_MIN_AGE_MINUTES
+            (default 120) in the past. Neither the range nor its clearance band
+            may touch a DST change.
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        source:
+          type: string
+          maxLength: 100
+          description: Free text; an empty or blank value is treated as absent.
+      required: [client, start, end, reason]
+
+    ProposalCreated:
+      type: object
+      properties:
+        activityId:
+          type: string
+          description: Absent on dry runs.
+        tag:
+          type: string
+        start:
+          type: string
+          format: date-time
+        end:
+          type: string
+          format: date-time
+        auditId:
+          type: integer
+        before:
+          type: array
+          description: Tag activities within ±30 min before the write.
+          items:
+            $ref: "#/components/schemas/TagActivity"
+        after:
+          type: array
+          description: Tag activities within ±30 min after the write (planned, on dry runs).
+          items:
+            $ref: "#/components/schemas/TagActivity"
 
     HealthResponse:
       type: object
@@ -38,6 +159,29 @@ components:
         manictime:
           type: boolean
           description: Present only when deep=true
+        writes:
+          type: object
+          description: Present only when deep=true and ManicTime is reachable
+          properties:
+            enabled:
+              type: boolean
+            reason:
+              type: ["string", "null"]
+              enum:
+                - disabled
+                - misconfigured
+                - operator_lock
+                - storage_unavailable
+                - upstream_check_failed
+                - null
+              description: >
+                disabled: WRITE_ENABLED is false. misconfigured: invalid or
+                missing settings (including non-numeric limits).
+                operator_lock: writes were locked after a failure or an
+                interrupted write; an operator must remove the flag file.
+                storage_unavailable: the audit/flag directory is not writable.
+                upstream_check_failed: timeline or allowlist check failed
+                (cached for 60 s before it is retried).
       required: [status]
 
 paths:
@@ -180,6 +324,351 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+
+  /api/proposed-tags:
+    get:
+      summary: List proposed tags
+      description: >
+        Proposed tags (names ending in the marker) overlapping the range,
+        owned or not, with their audit entries. Owned proposals the user has
+        retagged or deleted are reported with status promoted or gone.
+      parameters:
+        - name: fromTime
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+          description: ISO 8601 with UTC offset.
+        - name: toTime
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+          description: ISO 8601 with UTC offset; at most 31 days after fromTime.
+      responses:
+        "200":
+          description: Proposed tags
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  proposedTags:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: "#/components/schemas/TagActivity"
+                        - type: object
+                          properties:
+                            owned:
+                              type: boolean
+                            status:
+                              type: string
+                              enum: [active, promoted, gone]
+                            currentTag:
+                              type: ["string", "null"]
+                            audit:
+                              type: array
+                              items:
+                                type: object
+        "400":
+          description: invalid_range
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "502":
+          description: upstream_error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "503":
+          description: >
+            audit_unavailable — the audit log cannot be opened;
+            not_configured — TAGS_TIMELINE_KEY is missing or invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+
+    post:
+      summary: Create one proposed tag
+      description: >
+        Requires the propose key. Validates the allowlist, range, quota and
+        overlap, writes the activity, reads it back and rolls it back if
+        anything else changed near the proposal.
+
+
+        Overlap: no existing tag activity may overlap
+        [start - PROPOSED_CLEARANCE_MINUTES, end + PROPOSED_CLEARANCE_MINUTES]
+        (default 120; touching the band edge is fine), otherwise 409 overlap
+        lists the conflicts.
+
+
+        Integrity: only activities overlapping [start - 60 min, end + 60 min]
+        are compared after the write; changes further away are logged as a
+        warning and audited (action far_change), but do not roll back. Additions by others are tolerated unless they carry the
+        proposal's exact name.
+
+
+        Write state: a write is preceded by an audit intent and followed by
+        its outcome. If the outcome was never recorded (process killed
+        mid-write), /health?deep=true reports operator_lock and the next write
+        attempt locks writes (403 writes_disabled) until an operator checks
+        the timeline and removes the flag file. A create or delete whose
+        outcome is unknown, or that ManicTime accepted but the read-back
+        cannot confirm, locks writes the same way.
+
+
+        Dry run: the kill switch (WRITE_ENABLED=false) does not block a dry
+        run; every other reason for writes_disabled does.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            pattern: "^[\\w.:-]{1,128}$"
+          description: >
+            A repeated key returns the first result (header Idempotent-Replayed)
+            and writes nothing. If that proposal has since been deleted, the
+            key is consumed: 409 idempotency_conflict, use a new key.
+        - name: dryRun
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["true", "false"]
+          description: When "true", validates only and returns 200 with the planned result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProposalCreate"
+      responses:
+        "201":
+          description: Created (or replayed)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalCreated"
+        "200":
+          description: Dry run result; nothing written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalCreated"
+        "400":
+          description: tag_not_allowed, invalid_range, reason_required, idempotency_key_required, invalid_request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "409":
+          description: overlap, day_quota, idempotency_conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "403":
+          description: role_forbidden (read key) or writes_disabled (see /health?deep=true reasons)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "429":
+          description: Write rate limit exceeded (10/minute shared by POST and both DELETEs; only requests with the propose key count)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "502":
+          description: >
+            upstream_error (also when ManicTime responds too slowly to verify a
+            write in time, or returns no lastChangeId for the Tags timeline;
+            nothing written), integrity_rollback,
+            integrity_failed or rollback_failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "503":
+          description: audit_unavailable — the audit log cannot be opened
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+
+    delete:
+      summary: Delete all owned proposals in a range
+      description: >
+        Deletes only proposals created by this wrapper (audit log) that still
+        carry the proposed name. One audit entry per activity.
+        Each delete is verified like a create (changes to other activities
+        within 60 min of the proposal lock writes with integrity_failed). If the
+        request runs out of time, it stops with upstream_error and lists the
+        proposals already deleted; repeat the call for the rest.
+      parameters:
+        - name: fromTime
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+          description: ISO 8601 with UTC offset.
+        - name: toTime
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+          description: ISO 8601 with UTC offset; at most 31 days after fromTime.
+      responses:
+        "200":
+          description: Result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TagActivity"
+                  skipped:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        activityId:
+                          type: string
+                        reason:
+                          type: string
+                          enum: [not_found, not_owned]
+        "400":
+          description: invalid_range
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "403":
+          description: role_forbidden (read key) or writes_disabled (see /health?deep=true reasons)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "429":
+          description: Write rate limit exceeded (10/minute shared by POST and both DELETEs; only requests with the propose key count)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "502":
+          description: >
+            upstream_error (also when ManicTime responds too slowly to verify a
+            write in time, or returns no lastChangeId for the Tags timeline;
+            nothing written), integrity_rollback,
+            integrity_failed or rollback_failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "503":
+          description: audit_unavailable — the audit log cannot be opened
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+
+  /api/proposed-tags/{activity_id}:
+    delete:
+      summary: Delete one owned proposal
+      description: >
+        Deletes one proposal created by this wrapper that still carries the
+        proposed name, then reads the timeline back; changes to other
+        activities within 60 min of it lock writes (integrity_failed).
+      parameters:
+        - name: activity_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[\\w-]{1,128}$"
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TagActivity"
+        "404":
+          description: not_found — the proposal no longer exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "409":
+          description: not_owned — not created by this wrapper, or retagged by the user
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "403":
+          description: role_forbidden (read key) or writes_disabled (see /health?deep=true reasons)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "429":
+          description: Write rate limit exceeded (10/minute shared by POST and both DELETEs; only requests with the propose key count)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "502":
+          description: >
+            upstream_error (also when ManicTime responds too slowly to verify a
+            write in time, or returns no lastChangeId for the Tags timeline;
+            nothing written), integrity_rollback,
+            integrity_failed or rollback_failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
+        "503":
+          description: audit_unavailable — the audit log cannot be opened
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProposalError"
 
   /api/openapi.yaml:
     get:

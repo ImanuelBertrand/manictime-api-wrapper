@@ -110,7 +110,11 @@ class TestHealthCheck:
         mock_mt_client.check_health.return_value = True
         response = client.get("/health?deep=true")
         assert response.status_code == 200
-        assert response.json == {"status": "ok", "manictime": True}
+        assert response.json == {
+            "status": "ok",
+            "manictime": True,
+            "writes": {"enabled": False, "reason": "disabled"},
+        }
 
     def test_deep_health_degraded(self, client, mock_mt_client):
         mock_mt_client.check_health.return_value = False

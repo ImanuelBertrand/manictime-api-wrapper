@@ -17,6 +17,9 @@ services:
     image: ghcr.io/imanuelbertrand/manictime-api-wrapper:latest
     container_name: mt_api_wrapper_app
     restart: always
+    # Above gunicorn's --graceful-timeout (120 s): a stop or deploy must not
+    # kill a proposed-tag write before it is verified (docker/entrypoint.sh).
+    stop_grace_period: 130s
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
@@ -30,9 +33,28 @@ services:
       - MT_PASSWORD=${MT_PASSWORD}
       - API_KEY=${API_KEY}
       - CACHE_DEFAULT_TIMEOUT=${CACHE_DEFAULT_TIMEOUT:-300}
+      # Proposed tags (write path) — disabled unless explicitly enabled
+      - WRITE_ENABLED=${WRITE_ENABLED:-false}
+      - PROPOSE_API_KEY=${PROPOSE_API_KEY:-}
+      - TAGS_TIMELINE_KEY=${TAGS_TIMELINE_KEY:-}
+      - PROPOSED_CLIENTS=${PROPOSED_CLIENTS:-}
+      - PROPOSED_SUFFIX=${PROPOSED_SUFFIX:--proposed}
+      - PROPOSED_MAX_MINUTES=${PROPOSED_MAX_MINUTES:-120}
+      - PROPOSED_MAX_AGE_DAYS=${PROPOSED_MAX_AGE_DAYS:-14}
+      - PROPOSED_DAY_QUOTA_MINUTES=${PROPOSED_DAY_QUOTA_MINUTES:-60}
+      - DAY_BOUNDARY_HOUR=${DAY_BOUNDARY_HOUR:-4}
+      - MT_TZ=${MT_TZ:-Europe/Berlin}
+      - PROPOSED_CLEARANCE_MINUTES=${PROPOSED_CLEARANCE_MINUTES:-120}
+      - PROPOSED_MIN_AGE_MINUTES=${PROPOSED_MIN_AGE_MINUTES:-120}
+      - AUDIT_DB_PATH=/data/audit.sqlite
+      # Empty = writes-disabled.json next to the audit log. Keep it on /data.
+      - WRITES_DISABLED_FLAG=${WRITES_DISABLED_FLAG:-}
       - HTTPS_PROXY=http://squid:3128
       - HTTP_PROXY=http://squid:3128
       - NO_PROXY=localhost,127.0.0.1
+    volumes:
+      # Audit log (ownership of proposals) and the writes-disabled flag
+      - mt_api_wrapper_data:/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 10s
@@ -65,6 +87,9 @@ services:
       retries: 5
       start_period: 10s
       start_interval: 1s
+
+volumes:
+  mt_api_wrapper_data:
 
 networks:
   mt_api_wrapper_network:

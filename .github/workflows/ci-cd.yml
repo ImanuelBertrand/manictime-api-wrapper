@@ -39,6 +39,28 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
+      - name: Validate compose files
+        env:
+          # Stub values so interpolation does not warn or fail on missing .env
+          FLASK_ENV: production
+          SECRET_KEY: ci
+          SERVER_NAME: localhost:8000
+          APPLICATION_ROOT: /
+          PREFERRED_URL_SCHEME: http
+          MT_SERVER_URL: http://example.invalid
+          MT_USERNAME: ci
+          MT_PASSWORD: ci
+          API_KEY: ci
+          MT_HOSTNAME: example.invalid
+        run: |
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.override.yml config -q
+          # The web container only reaches ManicTime through Squid.
+          docker compose -f docker-compose.yml config --format json \
+            | jq -e '.services.web.environment.HTTPS_PROXY == "http://squid:3128"
+                     and .services.web.environment.HTTP_PROXY == "http://squid:3128"
+                     and ([.services.web.volumes[].target] == ["/data"])'
+
       - name: Ruff check
         run: uv run ruff check . --output-format=github
 
