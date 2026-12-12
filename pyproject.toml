@@ -15,7 +15,7 @@ dev = [
     "pytest==9.2.0",
     "pylint==4.1.5",
     "ruff==0.17.6",
-    "ty==1.1.0",
+    "ty==1.2.0",
     "pytest-timeout==2.4.0",
 ]
 
