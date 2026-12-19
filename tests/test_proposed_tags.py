@@ -1024,6 +1024,7 @@ class TestNearWindow:
 class TestAllowOverlap:
     """PROPOSED_ALLOW_OVERLAP=true, with the default clearance band."""
 
+    # Inside the RidersDeal user tag (13:00-14:48).
     INSIDE = {  # noqa: RUF012
         "start": "2026-11-23T14:00:00+01:00",
         "end": "2026-11-23T14:15:00+01:00",
@@ -1032,13 +1033,22 @@ class TestAllowOverlap:
     @pytest.fixture
     def overlapping(self, env, fake, monkeypatch):
         monkeypatch.setenv("PROPOSED_ALLOW_OVERLAP", "true")
+        monkeypatch.setenv("PROPOSED_MAX_AGE_DAYS", "3650")
         monkeypatch.delenv("PROPOSED_CLEARANCE_MINUTES")
         return make_app(fake).test_client()
 
-    def test_overlap_with_user_tag_leaves_it_unchanged(self, overlapping, fake):
+    def test_explicit_false_keeps_overlap_off(self, env, fake, monkeypatch):
+        monkeypatch.setenv("PROPOSED_ALLOW_OVERLAP", "false")
+        http = make_app(fake).test_client()
+        assert propose(http, client="Sarto", **self.INSIDE).status_code == 409
+        assert creates(fake) == []
+
+    def test_overlap_with_other_client_leaves_it_unchanged(self, overlapping, fake):
         before = fake.snapshot()
-        created = propose(overlapping, **self.INSIDE)
+        created = propose(overlapping, client="Sarto", **self.INSIDE)
         assert created.status_code == 201, created.json
+        assert created.json["start"] == self.INSIDE["start"]
+        assert created.json["end"] == self.INSIDE["end"]
         new_id = int(created.json["activityId"])
         assert {k: v for k, v in fake.snapshot().items() if k != new_id} == before
         deleted = overlapping.delete(f"/api/proposed-tags/{new_id}", headers=PROPOSE)
@@ -1048,31 +1058,156 @@ class TestAllowOverlap:
     def test_clearance_band_does_not_apply(self, overlapping):
         assert propose(overlapping).status_code == 201
 
-    def test_same_client_proposal_is_not_duplicated(self, overlapping, fake):
-        assert propose(overlapping, **self.INSIDE).status_code == 201
+    def test_cut_to_the_second_between_same_client_tags(self, overlapping, fake):
+        fake.activities[fake.user_tag]["end"] = wall("2026-11-23T14:48:27")
+        fake.add("RidersDeal", "2026-11-23T15:10:13", "2026-11-23T15:30:00")
+        # Only inside the read window of the uncut range: no change to report.
+        fake.add("Intern", "2026-11-23T02:35:00", "2026-11-23T02:45:00")
+        before = fake.snapshot()
+        wanted = {
+            "start": "2026-11-23T14:40:00+01:00",
+            "end": "2026-11-23T15:20:00+01:00",
+        }
+        dry = propose(overlapping, key="dry", dry_run=True, **wanted)
+        assert dry.status_code == 200
+        assert creates(fake) == []
+        response = propose(overlapping, **wanted)
+        assert response.status_code == 201, response.json
+        for body in (dry.json, response.json):
+            assert body["start"] == "2026-11-23T14:48:27+01:00"
+            assert body["end"] == "2026-11-23T15:10:13+01:00"
+        assert creates(fake)[0][3:] == ("2026-11-23T14:48:27+00:00", 21 * 60 + 46)
+        new_id = int(response.json["activityId"])
+        assert {k: v for k, v in fake.snapshot().items() if k != new_id} == before
+        path = overlapping.application.extensions[
+            "proposed_tags"
+        ].settings.audit_db_path
+        with sqlite3.connect(path) as db:
+            query = "SELECT COUNT(*) FROM audit WHERE action = 'far_change'"
+            assert db.execute(query).fetchone() == (0,)
+
+        replay = propose(overlapping, **wanted)
+        assert replay.status_code == 201
+        assert replay.headers["Idempotent-Replayed"] == "true"
+        assert replay.json["activityId"] == response.json["activityId"]
+        other = propose(overlapping, **{**wanted, "end": "2026-11-23T15:21:00+01:00"})
+        assert other.json["error"] == "idempotency_conflict"
+        assert len(creates(fake)) == 1
+
+    @pytest.mark.parametrize("end", ["14:15:00", "14:48:00", "14:49:00"])
+    def test_no_free_minute_is_refused(self, overlapping, fake, end):
+        fake.activities[fake.user_tag]["end"] = wall("2026-11-23T14:48:01")
         response = propose(
             overlapping,
-            key="k2",
-            start="2026-11-23T14:10:00+01:00",
-            end="2026-11-23T14:20:00+01:00",
+            start="2026-11-23T14:00:00+01:00",
+            end=f"2026-11-23T{end}+01:00",
         )
         assert response.status_code == 409
         assert response.json["error"] == "overlap"
-        assert [c["tag"] for c in response.json["conflicts"]] == ["RidersDeal-proposed"]
-        assert len(creates(fake)) == 1
+        assert response.json["free"] == []
+        assert response.json["conflicts"][0]["tag"] == "RidersDeal, :billable"
+        assert creates(fake) == []
 
-    def test_other_client_proposal_may_overlap(self, overlapping):
-        assert propose(overlapping, **self.INSIDE).status_code == 201
-        response = propose(overlapping, key="k2", client="Sarto", **self.INSIDE)
-        assert response.status_code == 201
+    def test_split_range_lists_free_parts(self, overlapping, fake):
+        fake.add("RidersDeal", "2026-11-23T15:05:10", "2026-11-23T15:05:20")
+        response = propose(
+            overlapping,
+            start="2026-11-23T14:48:00+01:00",
+            end="2026-11-23T15:20:00+01:00",
+        )
+        assert response.status_code == 409
+        assert response.json["free"] == [
+            {
+                "start": "2026-11-23T14:48:00+01:00",
+                "end": "2026-11-23T15:05:10+01:00",
+            },
+            {
+                "start": "2026-11-23T15:05:20+01:00",
+                "end": "2026-11-23T15:20:00+01:00",
+            },
+        ]
+        assert creates(fake) == []
+        # A request reaching into the short tag is cut at its edges.
+        first = propose(
+            overlapping,
+            key="k2",
+            start="2026-11-23T14:48:00+01:00",
+            end="2026-11-23T15:06:00+01:00",
+        )
+        assert first.json["end"] == "2026-11-23T15:05:10+01:00"
+        second = propose(
+            overlapping,
+            key="k3",
+            start="2026-11-23T15:05:00+01:00",
+            end="2026-11-23T15:20:00+01:00",
+        )
+        assert second.json["start"] == "2026-11-23T15:05:20+01:00"
 
-    def test_server_trimming_the_user_tag_locks_writes(self, overlapping, fake):
-        fake.trim_overlaps = True
-        response = propose(overlapping, **self.INSIDE)
+    @pytest.mark.parametrize(
+        ("name", "status"),
+        [
+            ("RidersDeal-proposed", 409),
+            ("RidersDeal, :billable", 409),  # promoted
+            ("RidersDeal-proposed, :billable", 409),
+            ("RidersDeal2, :billable", 201),
+            ("Sarto-proposed", 201),
+        ],
+    )
+    def test_same_time_is_not_proposed_twice(self, overlapping, fake, name, status):
+        first = propose(overlapping)
+        assert first.status_code == 201
+        fake.activities[int(first.json["activityId"])]["name"] = name
+        for dry_run in (True, False):
+            again = propose(overlapping, key=f"k2{dry_run}", dry_run=dry_run)
+            assert again.status_code == (200 if dry_run and status == 201 else status)
+
+    @pytest.mark.parametrize("kind", ["trim", "split", "cover", "identical"])
+    def test_changed_user_tag_locks_writes(self, overlapping, fake, kind):
+        times = ("2026-11-23T14:05:03", "2026-11-23T14:06:04")
+        if kind == "identical":
+            times = ("2026-11-23T14:00:00", "2026-11-23T14:15:00")
+        inner = fake.add("Intern", *times)
+        outer = fake.activities[fake.user_tag]
+
+        def misbehave(upstream, _new_id):
+            if kind in {"cover", "identical"}:
+                del upstream.activities[inner]
+                return
+            if kind == "split":
+                upstream.add(
+                    outer["name"], "2026-11-23T14:15:00", outer["end"].isoformat()
+                )
+            outer["end"] = wall("2026-11-23T14:00:00")
+
+        fake.on_create = misbehave
+        response = propose(overlapping, client="Sarto", **self.INSIDE)
         assert response.status_code == 502
         assert response.json["error"] == "rollback_failed"
         health = overlapping.get("/health?deep=true").json
         assert health["writes"] == {"enabled": False, "reason": "operator_lock"}
+
+    def test_misplaced_summer_write_locks_after_first_damage(self, overlapping, fake):
+        """A server reading +00:00 as UTC stores 2 h later in summer, outside
+        the integrity window around the requested range."""
+        fake.server_utc = True
+        fake.trim_overlaps = True
+        tags = [
+            fake.add("Intern", f"2026-07-0{d}T11:45:07", f"2026-07-0{d}T13:00:09")
+            for d in (6, 7)
+        ]
+        before = fake.snapshot()
+        results = [
+            propose(
+                overlapping,
+                key=f"k{d}",
+                start=f"2026-07-0{d}T10:00:00+02:00",
+                end=f"2026-07-0{d}T10:15:00+02:00",
+            ).json["error"]
+            for d in (6, 7)
+        ]
+        assert results == ["rollback_failed", "writes_disabled"]
+        assert fake.snapshot()[tags[0]] != before[tags[0]]
+        assert fake.snapshot()[tags[1]] == before[tags[1]]
 
 
 class TestClearance:
@@ -1203,16 +1338,15 @@ class TestFindings:
     @pytest.mark.parametrize(
         ("start", "end"),
         [
-            ("2026-11-23T14:48:30+01:00", "2026-11-23T15:03:00+01:00"),
             ("2026-11-23T14:48:00.500+01:00", "2026-11-23T15:03:00+01:00"),
             ("2026-11-23T14:48:00+01:00", "2026-11-23T15:03:00.000001+01:00"),
         ],
     )
-    def test_times_must_be_whole_minutes(self, client, fake, start, end):
+    def test_fractions_of_a_second_are_refused(self, client, fake, start, end):
         response = propose(client, start=start, end=end)
         assert response.status_code == 400
         assert response.json["error"] == "invalid_range"
-        assert "whole minutes" in response.json["detail"]
+        assert "whole seconds" in response.json["detail"]
         assert creates(fake) == []
 
     @pytest.mark.parametrize(
@@ -1251,6 +1385,30 @@ class TestFindings:
         fake.tags = ["RidersDeal", "Sarto"]
         assert client.get("/health?deep=true").json["writes"]["enabled"] is True
         assert len(calls) == 2
+
+    def test_seconds_are_accepted(self, client, fake):
+        fake.activities[fake.user_tag]["end"] = wall("2026-11-23T14:48:27")
+        refused = propose(client, start="2026-11-23T14:48:26+01:00")
+        assert refused.json["error"] == "overlap"
+        response = propose(
+            client,
+            key="k2",
+            start="2026-11-23T14:48:27+01:00",
+            end="2026-11-23T15:03:09+01:00",
+        )
+        assert response.status_code == 201, response.json
+        assert response.json["start"] == "2026-11-23T14:48:27+01:00"
+        assert response.json["end"] == "2026-11-23T15:03:09+01:00"
+        assert creates(fake)[0][3:] == ("2026-11-23T14:48:27+00:00", 14 * 60 + 42)
+
+    @pytest.mark.parametrize(
+        ("end", "status"), [("14:48:59", 400), ("14:49:00", 201), ("15:48:01", 409)]
+    )
+    def test_limits_apply_to_the_second(self, client, end, status):
+        response = propose(client, end=f"2026-11-23T{end}+01:00")
+        assert response.status_code == status
+        if status == 409:
+            assert response.json["error"] == "day_quota"
 
     def test_empty_source_is_treated_as_absent(self, client):
         assert propose(client, source="").status_code == 201

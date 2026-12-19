@@ -7,12 +7,13 @@ I2  tag name is exactly <allowlisted client><suffix>
 I3  only proposals created by this wrapper (audit log) can be deleted; no update
 I4  no overlap with any existing activity (touching edges allowed)
 I4  ... plus a clearance band around the proposal (PROPOSED_CLEARANCE_MINUTES)
-I4  ... unless PROPOSED_ALLOW_OVERLAP is set: then only an overlapping proposal
-    with the same name is refused
+I4  ... unless PROPOSED_ALLOW_OVERLAP is set: then other clients' tags may
+    overlap, and the proposal is cut, to the second, where a tag or proposal of
+    the same client starts or ends
 I5  read-back after every write; any change to an existing activity near the
     proposal (+-60 min) -> rollback; changes further away are only logged
 I6  duration, min-age (PROPOSED_MIN_AGE_MINUTES) and max-age limits; whole
-    minutes only
+    seconds only
 I7  per-local-day quota of proposed time
 I8  non-empty reason
 I9  Idempotency-Key replays the first result
@@ -343,6 +344,29 @@ def _tag_names(combinations: Iterable[object]) -> set[str]:
         if isinstance(combination, str)
         for tag in combination.split(",")
     }
+
+
+def free_ranges(
+    start: datetime, end: datetime, taken: Iterable[TagActivity]
+) -> list[tuple[datetime, datetime]]:
+    """Parts of [start, end] not covered by ``taken``, in whole seconds.
+
+    Parts shorter than MIN_DURATION are dropped: they are too short to propose.
+    """
+    second = timedelta(seconds=1)
+    free = []
+    cursor = start
+    for activity in sorted(taken, key=lambda a: a.start):
+        if activity.start >= end:
+            break
+        # Never round into a tag: down to its start, up from its end.
+        free.append((cursor, activity.start.replace(microsecond=0)))
+        tag_end = activity.end.replace(microsecond=0)
+        if tag_end < activity.end:
+            tag_end += second
+        cursor = max(cursor, tag_end)
+    free.append((cursor, end))
+    return [(lo, hi) for lo, hi in free if hi - lo >= MIN_DURATION]
 
 
 def parse_offset_datetime(value: object, name: str) -> datetime:
@@ -791,11 +815,8 @@ class ProposedTagService:
         max_duration = timedelta(minutes=self.settings.max_minutes)
         clearance = timedelta(minutes=self.settings.clearance_minutes)
         problem = None
-        if any(
-            v.second or v.microsecond
-            for v in (start, end, to_wall(start, tz), to_wall(end, tz))
-        ):
-            problem = "times must be whole minutes"
+        if start.microsecond or end.microsecond:
+            problem = "times must be whole seconds"
         elif not start < end:
             problem = "start must be before end"
         elif not MIN_DURATION <= end - start <= max_duration:
@@ -981,7 +1002,13 @@ class ProposedTagService:
         snapshot = self._read_snapshot(window)
         last_change_id = _require_change_id(snapshot)
         before = snapshot.activities
-        self._check_overlap(request, before)
+        if self.settings.allow_overlap:
+            request = self._cut_to_free_time(request, before)
+            # The read-back covers the window of the cut range.
+            window = self._window(request.start_wall, request.end_wall)
+            before = [a for a in before if a.overlaps(*window)]
+        else:
+            self._check_overlap(request, before)
         self._check_quota(request, before)
         if dry_run:
             planned = TagActivity(
@@ -1015,10 +1042,14 @@ class ProposedTagService:
             )
 
     def _replay(self, entry: AuditEntry, request: ProposalRequest) -> Result:
+        # Compare with the range that was requested: the stored one may be cut.
+        tz = self.settings.tz
+        start = parse_offset_datetime(entry.request.get("start"), "start")
+        end = parse_offset_datetime(entry.request.get("end"), "end")
         same = (
             entry.name == request.name
-            and entry.start_wall == request.start_wall
-            and entry.end_wall == request.end_wall
+            and to_wall(start, tz) == request.start_wall
+            and to_wall(end, tz) == request.end_wall
         )
         if not same or entry.response is None:
             raise ProposalError(
@@ -1035,25 +1066,47 @@ class ProposedTagService:
             )
         return Result(201, {**entry.response, "auditId": entry.audit_id}, replayed=True)
 
+    def _cut_to_free_time(
+        self, request: ProposalRequest, activities: list[TagActivity]
+    ) -> ProposalRequest:
+        """Cut the proposal where tags of the same client start or end.
+
+        A promoted proposal carries the client's own tag, so the same time is
+        not proposed again after the user accepted it.
+        """
+        start, end = request.start_wall, request.end_wall
+        same_client = [
+            a
+            for a in activities
+            if a.overlaps(start, end)
+            and _tag_names([a.name]) & {request.client, request.name}
+        ]
+        free = free_ranges(start, end, same_client)
+        if len(free) == 1:
+            lo, hi = free[0]
+            return dataclasses.replace(request, start_wall=lo, end_wall=hi)
+        tz = self.settings.tz
+        raise ProposalError(
+            STATUS_CONFLICT,
+            "overlap",
+            "tags of the same client split the range; propose each free part separately"
+            if free
+            else "tags of the same client leave no free minute in the range",
+            conflicts=self._json(same_client),
+            extra={
+                "free": [
+                    {
+                        "start": from_wall(lo, tz).isoformat(),
+                        "end": from_wall(hi, tz).isoformat(),
+                    }
+                    for lo, hi in free
+                ]
+            },
+        )
+
     def _check_overlap(
         self, request: ProposalRequest, activities: list[TagActivity]
     ) -> None:
-        if self.settings.allow_overlap:
-            # Other tags may overlap, but the same time is not proposed twice.
-            duplicates = [
-                a
-                for a in activities
-                if a.name == request.name
-                and a.overlaps(request.start_wall, request.end_wall)
-            ]
-            if duplicates:
-                raise ProposalError(
-                    STATUS_CONFLICT,
-                    "overlap",
-                    "proposal overlaps an existing proposal for the same client",
-                    conflicts=self._json(duplicates),
-                )
-            return
         minutes = self.settings.clearance_minutes
         clearance = timedelta(minutes=minutes)
         lo, hi = request.start_wall - clearance, request.end_wall + clearance
@@ -1087,7 +1140,7 @@ class ProposedTagService:
                     STATUS_CONFLICT,
                     "day_quota",
                     f"proposed time on {day.date()} would be "
-                    f"{(used + new).total_seconds() / 60:.0f} min "
+                    f"{round((used + new).total_seconds() / 60, 1):g} min "
                     f"(quota {self.settings.day_quota_minutes} min)",
                     conflicts=self._json(
                         [p for p in proposals if p.overlaps(day, day_end)]
@@ -1127,7 +1180,6 @@ class ProposedTagService:
             self._clear_cache()
 
         after = self._read_back_or_lock(request, "create read-back failed")
-        damage = self._damage(before, after, request.start_wall, request.end_wall)
         # Ours: new activities with our exact name, plus whatever ManicTime said
         # it created, whatever it is called now (e.g. a normalised name).
         ours = [
@@ -1135,6 +1187,7 @@ class ProposedTagService:
             for a in added_activities(before, after)
             if a.name == request.name or a.activity_id == created_id
         ]
+        damage = self._damage(before, after, *_affected_range(request, ours))
         matching = [
             a
             for a in ours
@@ -1275,7 +1328,7 @@ class ProposedTagService:
                 _logger.warning("Rollback delete failed", exc_info=True)
         self._clear_cache()
         after = self._read_back_or_lock(request, "rollback read-back failed")
-        remaining = self._damage(before, after, request.start_wall, request.end_wall)
+        remaining = self._damage(before, after, *_affected_range(request, ours))
         removed_ids = {a.activity_id for a in ours}
         leftover = [
             a
@@ -1638,6 +1691,20 @@ class ProposedTagService:
             )
         items.sort(key=lambda item: (item["start"], item["activityId"]))
         return {"proposedTags": items}
+
+
+def _affected_range(
+    request: ProposalRequest, ours: list[TagActivity]
+) -> tuple[datetime, datetime]:
+    """The requested range plus wherever ManicTime actually stored it.
+
+    A misplaced write can damage tags at its actual position, which may be
+    outside the integrity window around the requested one.
+    """
+    return (
+        min([request.start_wall, *(a.start for a in ours)]),
+        max([request.end_wall, *(a.end for a in ours)]),
+    )
 
 
 def _require_change_id(snapshot: TimelineSnapshot) -> str:

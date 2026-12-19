@@ -66,6 +66,20 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/TagActivity"
+        free:
+          type: array
+          description: >
+            Overlap with PROPOSED_ALLOW_OVERLAP=true only: parts of the
+            requested range (1 min or longer) without a tag of the same client.
+          items:
+            type: object
+            properties:
+              start:
+                type: string
+                format: date-time
+              end:
+                type: string
+                format: date-time
         deleted:
           type: array
           description: Range delete only — proposals deleted before the error.
@@ -103,13 +117,13 @@ components:
           type: string
           format: date-time
           description: >
-            ISO 8601 with UTC offset, whole minutes (non-zero seconds or
-            fractions are rejected with invalid_range).
+            ISO 8601 with UTC offset, whole seconds (fractions of a second are
+            rejected with invalid_range).
         end:
           type: string
           format: date-time
           description: >
-            ISO 8601 with UTC offset, whole minutes; 1 min to
+            ISO 8601 with UTC offset, whole seconds; 1 min to
             PROPOSED_MAX_MINUTES after start, at least PROPOSED_MIN_AGE_MINUTES
             (default 120) in the past. Neither the range nor its clearance band
             may touch a DST change.
@@ -134,9 +148,11 @@ components:
         start:
           type: string
           format: date-time
+          description: Stored start; later than requested if the range was cut.
         end:
           type: string
           format: date-time
+          description: Stored end; earlier than requested if the range was cut.
         auditId:
           type: integer
         before:
@@ -411,13 +427,16 @@ paths:
         Overlap: no existing tag activity may overlap
         [start - PROPOSED_CLEARANCE_MINUTES, end + PROPOSED_CLEARANCE_MINUTES]
         (default 120; touching the band edge is fine), otherwise 409 overlap
-        lists the conflicts. With PROPOSED_ALLOW_OVERLAP=true, other tags may
-        overlap and the band is ignored; only an overlapping proposal with the
-        same name is refused.
+        lists the conflicts. With PROPOSED_ALLOW_OVERLAP=true, tags of other
+        clients may overlap and the band only applies to the DST check. Tags
+        and proposals of the same client still never overlap: the proposal is
+        cut, to the second, where they start or end, and the response has the
+        stored times. If no free minute is left, or the range is split into
+        several free parts, the answer is 409 overlap with the parts in free.
 
 
         Integrity: only activities overlapping [start - 60 min, end + 60 min]
-        are compared after the write; changes further away are logged as a
+        (extended to where ManicTime actually stored the proposal) are compared after the write; changes further away are logged as a
         warning and audited (action far_change), but do not roll back. Additions by others are tolerated unless they carry the
         proposal's exact name.
 
