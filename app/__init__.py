@@ -9,6 +9,7 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 
 from .mt_client import ManicTimeAPIError, ManicTimeClient
+from .proposed_tags import build_service
 
 cache = Cache()
 limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
@@ -31,6 +32,9 @@ def create_app():
     app.config["MT_USERNAME"] = os.environ["MT_USERNAME"]
     app.config["MT_PASSWORD"] = os.environ["MT_PASSWORD"]
     app.config["API_KEY"] = os.environ["API_KEY"]
+    app.config["PROPOSE_API_KEY"] = os.environ.get("PROPOSE_API_KEY") or None
+    # Only the proposed-tags endpoints accept a body; keep it small.
+    app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
 
     app.config["CACHE_TYPE"] = "SimpleCache"
     app.config["CACHE_DEFAULT_TIMEOUT"] = int(
@@ -48,6 +52,10 @@ def create_app():
         server_url=app.config["MT_SERVER_URL"],
         username=app.config["MT_USERNAME"],
         password=app.config["MT_PASSWORD"],
+    )
+
+    app.extensions["proposed_tags"] = build_service(
+        read_api_key=app.config["API_KEY"], clear_cache=cache.clear
     )
 
     logger = logging.getLogger(__name__)
@@ -81,8 +89,10 @@ def create_app():
         )
         return response
 
+    from .proposed_routes import bp as proposed_bp  # noqa: PLC0415
     from .routes import bp  # noqa: PLC0415
 
     app.register_blueprint(bp)
+    app.register_blueprint(proposed_bp)
 
     return app

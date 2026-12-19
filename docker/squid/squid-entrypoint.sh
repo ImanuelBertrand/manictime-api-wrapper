@@ -9,4 +9,10 @@ if [ -w /etc/squid/squid.conf ]; then
     envsubst '${MT_HOSTNAME} ${MT_PORT}' < /etc/squid/squid.conf.template > /etc/squid/squid.conf
 fi
 
-exec squid -NYC --foreground
+# A restarted container keeps its filesystem, including the PID file of the
+# previous run. Squid runs as PID 1 again, finds "PID 1" in that file and
+# refuses to start ("Squid is already running"), so remove it first. Nothing
+# else can be running in this container at this point.
+rm -f /run/squid.pid /var/run/squid.pid
+
+exec squid -NYC

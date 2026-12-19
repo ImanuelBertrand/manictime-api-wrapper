@@ -1,0 +1,1627 @@
+"""Proposed tags: the wrapper's only write capability.
+
+Every invariant from the requirements is enforced here, server-side:
+
+I1  writes only go to the configured Tags timeline (never addressable)
+I2  tag name is exactly <allowlisted client><suffix>
+I3  only proposals created by this wrapper (audit log) can be deleted; no update
+I4  no overlap with any existing activity (touching edges allowed)
+I4  ... plus a clearance band around the proposal (PROPOSED_CLEARANCE_MINUTES)
+I5  read-back after every write; any change to an existing activity near the
+    proposal (+-60 min) -> rollback; changes further away are only logged
+I6  duration, min-age (PROPOSED_MIN_AGE_MINUTES) and max-age limits; whole
+    minutes only
+I7  per-local-day quota of proposed time
+I8  non-empty reason
+I9  Idempotency-Key replays the first result
+
+Writes are serialised by a process lock plus a file lock, and a failed
+rollback disables writes persistently until an operator removes the flag file.
+Every upstream write is bracketed by intent/closing audit rows; an intent left
+open (process killed mid-write) locks writes at the next write attempt.
+
+Time budget: each write request runs under an operation deadline
+(OPERATION_BUDGET_SECONDS). Every upstream HTTP exchange is capped at the time
+left (see mt_client.DEADLINE_CALL_TIMEOUT), and a create/delete is only sent
+while POST_WRITE_RESERVE_SECONDS remain for its verification. A verification
+cut off by the deadline fails closed (writes locked). Gunicorn runs gthread
+workers (a slow request never gets the worker killed) with a graceful timeout
+above the budget, so a shutdown does not interrupt a write before it is
+verified (docker/entrypoint.sh).
+"""
+
+import dataclasses
+import fcntl
+import json
+import logging
+import os
+import re
+import threading
+import time as monotonic_clock
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, time, timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import httpx
+from flask import current_app
+
+from .audit import (
+    ACTION_INTENT,
+    ACTION_INTENT_CLOSED,
+    RESULT_SUCCESS,
+    AuditEntry,
+    AuditLog,
+    AuditUnavailableError,
+    NewEntry,
+)
+from .mt_client import ManicTimeAPIError, ManicTimeClient
+from .tags_timeline import (
+    TagActivity,
+    TimelineShapeError,
+    TimelineSnapshot,
+    crosses_offset_change,
+    extract_created_id,
+    from_wall,
+    is_ambiguous,
+    parse_timeline,
+    to_wall,
+    wall_to_upstream,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator, Mapping
+
+_logger = logging.getLogger(__name__)
+
+TIMELINE_KEY_PATTERN = re.compile(r"[\w-]{1,128}")
+ACTIVITY_ID_PATTERN = re.compile(r"[\w-]{1,128}")
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"[\w.:-]{1,128}")
+# No commas (tag separator), no colons (":billable"), no leading/trailing space.
+CLIENT_PATTERN = re.compile(r"[A-Za-z0-9](?:[\w .&+-]{0,62}[\w&+])?")
+SUFFIX_PATTERN = re.compile(r"-[a-z0-9][a-z0-9-]{0,31}")
+
+MAX_REASON_LENGTH = 500
+HOURS_PER_DAY = 24
+MAX_SOURCE_LENGTH = 100
+MIN_DURATION = timedelta(minutes=1)
+MAX_LIST_RANGE = timedelta(days=31)
+# Margin around every pre-read/read-back so long activities are always seen.
+READ_MARGIN = timedelta(hours=12)
+CONTEXT_MARGIN = timedelta(minutes=30)
+# Integrity check: only changes to activities overlapping the proposal +- this
+# margin count as damage. The wider read window is still read (quota, overlap).
+NEAR_MARGIN = timedelta(minutes=60)
+# The clearance band must stay inside READ_MARGIN so the pre-read covers it.
+MAX_CLEARANCE_MINUTES = 720
+# A proposal must have ended this long ago, so it cannot meet activities the
+# desktop client has not synced yet (or a tag still being recorded).
+MAX_MIN_AGE_MINUTES = 1440
+READ_BACK_ATTEMPTS = 3
+# A failed upstream configuration check is cached this long (the deep health
+# check is unauthenticated and must not trigger upstream calls on every hit).
+UPSTREAM_RETRY_SECONDS = 60.0
+# Time budget per write request; see the module docstring and entrypoint.sh.
+OPERATION_BUDGET_SECONDS = 80.0
+POST_WRITE_RESERVE_SECONDS = 50.0
+CREATE_FIELDS = frozenset({"client", "start", "end", "reason", "source"})
+
+STATUS_BAD_REQUEST = 400
+STATUS_FORBIDDEN = 403
+STATUS_NOT_FOUND = 404
+STATUS_CONFLICT = 409
+STATUS_BAD_GATEWAY = 502
+STATUS_SERVICE_UNAVAILABLE = 503
+HTTP_SERVER_ERROR = 500
+
+
+class ProposalError(Exception):
+    def __init__(  # noqa: PLR0913
+        self,
+        status: int,
+        code: str,
+        detail: str,
+        *,
+        conflicts: list[dict] | None = None,
+        extra: dict | None = None,
+        upstream_status: int | None = None,
+    ) -> None:
+        super().__init__(f"{code}: {detail}")
+        self.status = status
+        self.code = code
+        self.detail = detail
+        self.conflicts = conflicts or []
+        self.extra = extra or {}
+        self.upstream_status = upstream_status
+
+    def to_json(self) -> dict:
+        return {
+            "error": self.code,
+            "detail": self.detail,
+            "conflicts": self.conflicts,
+            **self.extra,
+        }
+
+
+def _bool_env(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+_DEADLINE: ContextVar[float | None] = ContextVar("proposed_tags_deadline", default=None)
+
+
+def _int_env(
+    env: Mapping[str, str], name: str, default: int, problems: list[str]
+) -> int:
+    """Parse an integer setting; a bad value is a config problem, not a crash."""
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        problems.append(f"{name} must be an integer")
+        return default
+
+
+@dataclass(frozen=True)
+class ProposalSettings:
+    write_enabled: bool
+    propose_api_key: str | None
+    tags_timeline_key: str | None
+    suffix: str
+    clients: tuple[str, ...]
+    max_minutes: int
+    max_age_days: int
+    day_quota_minutes: int
+    day_boundary_hour: int
+    clearance_minutes: int
+    min_age_minutes: int
+    tz_name: str
+    audit_db_path: Path
+    disabled_flag_path: Path
+    problems: tuple[str, ...] = field(default=())
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.tz_name)
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str], read_api_key: str) -> ProposalSettings:
+        audit_path = Path(env.get("AUDIT_DB_PATH", "/data/audit.sqlite"))
+        parse_problems: list[str] = []
+        settings = cls(
+            write_enabled=_bool_env(env.get("WRITE_ENABLED")),
+            propose_api_key=env.get("PROPOSE_API_KEY") or None,
+            tags_timeline_key=env.get("TAGS_TIMELINE_KEY") or None,
+            suffix=env.get("PROPOSED_SUFFIX", "-proposed"),
+            clients=tuple(
+                c.strip()
+                for c in env.get("PROPOSED_CLIENTS", "").split(",")
+                if c.strip()
+            ),
+            max_minutes=_int_env(env, "PROPOSED_MAX_MINUTES", 120, parse_problems),
+            max_age_days=_int_env(env, "PROPOSED_MAX_AGE_DAYS", 14, parse_problems),
+            day_quota_minutes=_int_env(
+                env, "PROPOSED_DAY_QUOTA_MINUTES", 60, parse_problems
+            ),
+            day_boundary_hour=_int_env(env, "DAY_BOUNDARY_HOUR", 4, parse_problems),
+            clearance_minutes=_int_env(
+                env, "PROPOSED_CLEARANCE_MINUTES", 120, parse_problems
+            ),
+            min_age_minutes=_int_env(
+                env, "PROPOSED_MIN_AGE_MINUTES", 120, parse_problems
+            ),
+            tz_name=env.get("MT_TZ", "Europe/Berlin"),
+            audit_db_path=audit_path,
+            disabled_flag_path=Path(
+                env.get("WRITES_DISABLED_FLAG")
+                or audit_path.with_name("writes-disabled.json")
+            ),
+        )
+        return dataclasses.replace(
+            settings, problems=(*parse_problems, *settings.check(read_api_key))
+        )
+
+    def check(self, read_api_key: str) -> tuple[str, ...]:
+        """Static configuration problems; any problem keeps writes disabled.
+
+        WRITE_ENABLED is not a problem here: it is the kill switch, checked
+        separately because it alone still allows dry runs.
+        """
+        problems = []
+        if not self.propose_api_key:
+            problems.append("PROPOSE_API_KEY is not set")
+        elif self.propose_api_key == read_api_key:
+            problems.append("PROPOSE_API_KEY must differ from API_KEY")
+        if not self.tags_timeline_key or not TIMELINE_KEY_PATTERN.fullmatch(
+            self.tags_timeline_key
+        ):
+            problems.append("TAGS_TIMELINE_KEY is missing or invalid")
+        if not SUFFIX_PATTERN.fullmatch(self.suffix):
+            problems.append("PROPOSED_SUFFIX is invalid")
+        if not self.clients:
+            problems.append("PROPOSED_CLIENTS is empty")
+        problems.extend(
+            f"PROPOSED_CLIENTS entry {c!r} is invalid"
+            for c in self.clients
+            if not CLIENT_PATTERN.fullmatch(c) or c.endswith(self.suffix)
+        )
+        problems.extend(self._check_limits())
+        return tuple(problems)
+
+    def _check_limits(self) -> list[str]:
+        problems = []
+        if self.max_minutes < 1:
+            problems.append("PROPOSED_MAX_MINUTES must be at least 1")
+        if self.max_age_days < 1:
+            problems.append("PROPOSED_MAX_AGE_DAYS must be at least 1")
+        if self.day_quota_minutes < 1:
+            problems.append("PROPOSED_DAY_QUOTA_MINUTES must be at least 1")
+        if not 0 <= self.day_boundary_hour < HOURS_PER_DAY:
+            problems.append("DAY_BOUNDARY_HOUR must be 0-23")
+        if not 0 <= self.min_age_minutes <= MAX_MIN_AGE_MINUTES:
+            problems.append(f"PROPOSED_MIN_AGE_MINUTES must be 0-{MAX_MIN_AGE_MINUTES}")
+        if not 0 <= self.clearance_minutes <= MAX_CLEARANCE_MINUTES:
+            problems.append(
+                f"PROPOSED_CLEARANCE_MINUTES must be 0-{MAX_CLEARANCE_MINUTES}"
+            )
+        try:
+            ZoneInfo(self.tz_name)
+        except ZoneInfoNotFoundError, ValueError:
+            problems.append("MT_TZ is not a known time zone")
+        return problems
+
+
+@dataclass(frozen=True)
+class ProposalRequest:
+    client: str
+    name: str
+    start_wall: datetime
+    end_wall: datetime
+    reason: str
+    source: str | None
+    raw: dict
+
+    @property
+    def duration(self) -> timedelta:
+        return self.end_wall - self.start_wall
+
+
+@dataclass(frozen=True)
+class Result:
+    status: int
+    body: dict
+    replayed: bool = False
+
+
+def added_activities(
+    before: list[TagActivity], after: list[TagActivity]
+) -> list[TagActivity]:
+    before_ids = {a.activity_id for a in before}
+    return [a for a in after if a.activity_id not in before_ids]
+
+
+def changed_activities(
+    before: list[TagActivity],
+    after: list[TagActivity],
+    near: tuple[datetime, datetime],
+) -> tuple[list[TagActivity], list[TagActivity]]:
+    """Changed or vanished activities, split into (near, elsewhere).
+
+    An activity is near if its old or its new version overlaps ``near``, so a
+    tag moved into or out of the proposal's neighbourhood counts as near.
+    """
+    lo, hi = near
+    after_by_id = {a.activity_id: a for a in after}
+    close: list[TagActivity] = []
+    far: list[TagActivity] = []
+    for old in before:
+        new = after_by_id.get(old.activity_id)
+        if new == old:
+            continue
+        is_near = old.overlaps(lo, hi) or (new is not None and new.overlaps(lo, hi))
+        (close if is_near else far).append(old)
+    return close, far
+
+
+def parse_offset_datetime(value: object, name: str) -> datetime:
+    if not isinstance(value, str):
+        raise ProposalError(
+            STATUS_BAD_REQUEST, "invalid_range", f"{name} must be a string"
+        )
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as e:
+        raise ProposalError(
+            STATUS_BAD_REQUEST, "invalid_range", f"{name} must be ISO 8601"
+        ) from e
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ProposalError(
+            STATUS_BAD_REQUEST, "invalid_range", f"{name} must include a UTC offset"
+        )
+    return parsed
+
+
+class ProposedTagService:
+    def __init__(
+        self,
+        settings: ProposalSettings,
+        *,
+        clear_cache: Callable[[], object],
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.audit = AuditLog(settings.audit_db_path)
+        self._clear_cache = clear_cache
+        self.now = now or (lambda: datetime.now(UTC))
+        self._thread_lock = threading.Lock()
+        self._upstream_ready = False
+        self._upstream_failure: tuple[float, str] | None = None
+        # Set when the flag file could not be written: writes stay locked in
+        # this process, and the intent of the failed write is left open so the
+        # first write after a restart locks again.
+        self._memory_lock: str | None = None
+
+    # ------------------------------------------------------------------ status
+
+    @staticmethod
+    def _client() -> ManicTimeClient:
+        return current_app.extensions["mt_client"]
+
+    @property
+    def _timeline_key(self) -> str:
+        """The configured Tags timeline; writes are disabled if it is invalid."""
+        key = self.settings.tags_timeline_key
+        if key is None or not TIMELINE_KEY_PATTERN.fullmatch(key):
+            raise ProposalError(
+                STATUS_SERVICE_UNAVAILABLE,
+                "not_configured",
+                "TAGS_TIMELINE_KEY is missing or invalid",
+            )
+        return key
+
+    def write_status(
+        self, *, dry_run: bool = False
+    ) -> tuple[bool, str | None, str | None]:
+        """(enabled, reason code, detail). Reason codes are safe to expose.
+
+        A dry run only tolerates the kill switch (WRITE_ENABLED=false); every
+        other reason blocks it as well.
+        """
+        problems = self.settings.problems
+        if not self.settings.write_enabled and not dry_run:
+            return False, "disabled", "; ".join(("WRITE_ENABLED is false", *problems))
+        if problems:
+            return False, "misconfigured", "; ".join(problems)
+        local = self._local_problem()
+        if local:
+            return False, *local
+        problem = self._check_upstream()
+        if problem:
+            return False, "upstream_check_failed", problem
+        return True, None, None
+
+    def require_writes(self, *, dry_run: bool = False) -> None:
+        try:
+            interrupted = self._interrupted_intents()
+        except AuditUnavailableError:
+            interrupted = []  # reported by write_status below
+        if interrupted:
+            # Persist the lock now, as the locked preflight would.
+            with self._write_lock():
+                self._reconcile_intents()
+        enabled, _code, detail = self.write_status(dry_run=dry_run)
+        if not enabled:
+            raise ProposalError(STATUS_FORBIDDEN, "writes_disabled", detail or "")
+
+    def _lock_detail(self) -> str | None:
+        if self._memory_lock is not None:
+            return (
+                f"writes locked after a failure ({self._memory_lock}); the flag "
+                "file could not be written"
+            )
+        flag = self.settings.disabled_flag_path
+        if flag.exists():
+            return f"writes locked after a failure ({flag})"
+        return None
+
+    def _local_problem(self) -> tuple[str, str] | None:
+        """(reason code, detail) of a lock or storage problem, if any."""
+        lock = self._lock_detail()
+        if lock:
+            return "operator_lock", lock
+        storage = self._storage_problem()
+        if storage:
+            return "storage_unavailable", storage
+        try:
+            interrupted = self._interrupted_intents()
+        except AuditUnavailableError:
+            return "storage_unavailable", "audit log unavailable"
+        if interrupted:
+            ids = [e.audit_id for e in interrupted]
+            return (
+                "operator_lock",
+                f"interrupted write with unknown outcome (intent ids {ids})",
+            )
+        return None
+
+    def _interrupted_intents(self) -> list[AuditEntry]:
+        """Intents left open by an interrupted write (see _reconcile_intents).
+
+        Only checked while the write lock is free, so an open intent cannot
+        belong to a write in flight in this process. Under the lock (a write
+        or its preflight is running) the check is skipped: the preflight
+        reconciles open intents itself.
+        """
+        if not self._thread_lock.acquire(blocking=False):
+            return []
+        try:
+            return self.audit.open_intents()
+        finally:
+            self._thread_lock.release()
+
+    def _storage_problem(self) -> str | None:
+        """Fail closed if the audit log or the lock flag could not be written."""
+        directories = dict.fromkeys(
+            (
+                self.settings.audit_db_path.parent,
+                self.settings.disabled_flag_path.parent,
+            )
+        )
+        for directory in directories:
+            if not directory.is_dir() or not os.access(directory, os.W_OK | os.X_OK):
+                return f"{directory} is not a writable directory"
+        return None
+
+    def _check_upstream(self) -> str | None:
+        """Startup check, run lazily; cached once it passes, retried after 60 s."""
+        if self._upstream_ready:
+            return None
+        failure = self._upstream_failure
+        if (
+            failure
+            and monotonic_clock.monotonic() - failure[0] < UPSTREAM_RETRY_SECONDS
+        ):
+            return failure[1]
+        problem = self._run_upstream_check()
+        if problem:
+            self._upstream_failure = (monotonic_clock.monotonic(), problem)
+            return problem
+        self._upstream_failure = None
+        self._upstream_ready = True
+        return None
+
+    def _run_upstream_check(self) -> str | None:
+        client = self._client()
+        try:
+            timelines = client.get_timelines(**self._deadline_kwargs())
+            tags = client.get_tag_combinations(get_all=True, **self._deadline_kwargs())
+        except (ManicTimeAPIError, httpx.HTTPError) as e:
+            _logger.warning("Proposed tags upstream check failed: %s", e)
+            return "ManicTime unreachable during configuration check"
+        except Exception:
+            _logger.exception("Proposed tags upstream check failed unexpectedly")
+            return "configuration check failed unexpectedly"
+        problem = self._check_timeline(timelines) or self._check_clients(tags)
+        if problem:
+            _logger.error("Proposed tags disabled: %s", problem)
+        return problem
+
+    def _check_timeline(self, payload: object) -> str | None:
+        timelines = payload.get("timelines") if isinstance(payload, dict) else None
+        for timeline in timelines if isinstance(timelines, list) else []:
+            if not isinstance(timeline, dict):
+                continue
+            if self._timeline_key not in {
+                timeline.get("timelineKey"),
+                timeline.get("timelineId"),
+            }:
+                continue
+            type_info = timeline.get("timelineType") or timeline.get("schema") or {}
+            type_name = (
+                type_info.get("typeName") or type_info.get("name")
+                if isinstance(type_info, dict)
+                else None
+            )
+            if isinstance(type_name, str) and type_name.lower().endswith("/tags"):
+                return None
+            return "TAGS_TIMELINE_KEY is not a Tags timeline"
+        return "TAGS_TIMELINE_KEY not found in /api/timelines"
+
+    def _check_clients(self, payload: object) -> str | None:
+        combos = payload.get("tagCombinations") if isinstance(payload, dict) else None
+        known = {
+            tag.strip()
+            for combo in (combos if isinstance(combos, list) else [])
+            if isinstance(combo, str)
+            for tag in combo.split(",")
+        }
+        missing = [c for c in self.settings.clients if c not in known]
+        if missing:
+            return f"allowlisted clients not found in tags: {', '.join(missing)}"
+        return None
+
+    def _disable_writes(self, reason: str, details: dict) -> bool:
+        """Lock writes; True if the lock was persisted to the flag file.
+
+        The in-memory lock is set first, so writes are locked even if the flag
+        file cannot be written; it is dropped once the file carries the lock.
+        """
+        self._memory_lock = reason
+        flag = self.settings.disabled_flag_path
+        payload = {"reason": reason, "at": self.now().isoformat(), **details}
+        tmp = flag.with_name(flag.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(payload, indent=2))
+            tmp.replace(flag)
+        except OSError:
+            _logger.critical(
+                "Proposed-tag writes locked in memory only (%s): cannot write %s",
+                reason,
+                flag,
+                exc_info=True,
+            )
+            return False
+        self._memory_lock = None
+        _logger.critical("Proposed-tag writes disabled: %s (%s)", reason, flag)
+        return True
+
+    @contextmanager
+    def _write_lock(self) -> Generator[None]:
+        lock_path = self.settings.audit_db_path.with_name(
+            self.settings.audit_db_path.name + ".lock"
+        )
+        with self._thread_lock, lock_path.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def _locked_preflight(self, *, dry_run: bool) -> None:
+        """Re-check under the write lock: state may have changed while waiting."""
+        self._reconcile_intents()
+        self.require_writes(dry_run=dry_run)
+
+    def _reconcile_intents(self) -> None:
+        """Lock writes if an earlier write never recorded its outcome.
+
+        Runs under the write lock, so no write can be in flight. The open
+        intents are closed as "interrupted" only once the lock is persisted;
+        the operator then checks the timeline and removes the flag file.
+        """
+        open_intents = self.audit.open_intents()
+        if not open_intents:
+            return
+        ids = [e.audit_id for e in open_intents]
+        _logger.critical("Writes with unknown outcome (intent ids %s)", ids)
+        if not self._disable_writes(
+            "interrupted write: the outcome of an upstream write is unknown",
+            {"intentIds": ids},
+        ):
+            return
+        for entry in open_intents:
+            self.audit.append(
+                NewEntry(
+                    key_role=entry.key_role,
+                    action=ACTION_INTENT_CLOSED,
+                    request=entry.request,
+                    result="interrupted",
+                    intent_id=entry.audit_id,
+                )
+            )
+
+    @contextmanager
+    def _intent(self, intent: NewEntry) -> Generator[None]:
+        """Bracket an upstream write with intent and closing audit rows."""
+        intent_id = self.audit.append(intent)
+        result = "error"
+        close = True
+        try:
+            yield
+            result = RESULT_SUCCESS
+        except ProposalError as e:
+            result = e.code
+            raise
+        except Exception:
+            self._disable_writes(
+                "unexpected error during an upstream write", {"intentId": intent_id}
+            )
+            raise
+        except BaseException:
+            # SystemExit / KeyboardInterrupt: gunicorn aborts a timed-out worker
+            # with sys.exit() wherever it is. The outcome is unknown, so leave
+            # the intent open; the next write attempt then locks writes.
+            close = False
+            raise
+        finally:
+            if close:
+                self._close_intent(intent, intent_id, result)
+
+    def _close_intent(self, intent: NewEntry, intent_id: int, result: str) -> None:
+        if self._memory_lock is not None:
+            _logger.critical(
+                "Leaving intent %d open: the write lock exists only in memory",
+                intent_id,
+            )
+            return
+        try:
+            self.audit.append(
+                NewEntry(
+                    key_role=intent.key_role,
+                    action=ACTION_INTENT_CLOSED,
+                    request=intent.request,
+                    result=result,
+                    intent_id=intent_id,
+                )
+            )
+        except Exception:
+            # The intent stays open, so the next write attempt locks writes.
+            _logger.critical("Could not close intent %d", intent_id, exc_info=True)
+
+    @contextmanager
+    def _operation(self) -> Generator[None]:
+        """Run one write request under the operation deadline."""
+        deadline = monotonic_clock.monotonic() + OPERATION_BUDGET_SECONDS
+        token = _DEADLINE.set(deadline)
+        try:
+            yield
+        finally:
+            _DEADLINE.reset(token)
+
+    @staticmethod
+    def _deadline_kwargs() -> dict:
+        deadline = _DEADLINE.get()
+        return {} if deadline is None else {"deadline": deadline}
+
+    @staticmethod
+    def _ensure_write_budget() -> None:
+        """Only send a write while enough time is left to verify it."""
+        deadline = _DEADLINE.get()
+        remaining = None if deadline is None else deadline - monotonic_clock.monotonic()
+        if remaining is not None and remaining < POST_WRITE_RESERVE_SECONDS:
+            raise ProposalError(
+                STATUS_BAD_GATEWAY,
+                "upstream_error",
+                "ManicTime responds too slowly to verify a write in time; "
+                "nothing was written",
+            )
+
+    # -------------------------------------------------------------- validation
+
+    def _validate_create(self, body: object) -> ProposalRequest:
+        if not isinstance(body, dict):
+            raise ProposalError(
+                STATUS_BAD_REQUEST, "invalid_request", "body must be a JSON object"
+            )
+        unknown = sorted(set(body) - CREATE_FIELDS)
+        if unknown:
+            raise ProposalError(
+                STATUS_BAD_REQUEST,
+                "invalid_request",
+                f"unknown fields: {', '.join(unknown)}",
+            )
+        client = body.get("client")
+        if not isinstance(client, str) or client not in self.settings.clients:
+            raise ProposalError(
+                STATUS_BAD_REQUEST,
+                "tag_not_allowed",
+                "client must be exactly one allowlisted client name",
+            )
+        reason = body.get("reason")
+        if (
+            not isinstance(reason, str)
+            or not reason.strip()
+            or len(reason) > MAX_REASON_LENGTH
+        ):
+            raise ProposalError(
+                STATUS_BAD_REQUEST,
+                "reason_required",
+                f"reason must be 1-{MAX_REASON_LENGTH} characters",
+            )
+        source = body.get("source")
+        if isinstance(source, str) and not source.strip():
+            source = None  # an empty source is treated as absent
+        if source is not None and (
+            not isinstance(source, str) or len(source) > MAX_SOURCE_LENGTH
+        ):
+            raise ProposalError(
+                STATUS_BAD_REQUEST,
+                "invalid_request",
+                f"source must be a string of at most {MAX_SOURCE_LENGTH} characters",
+            )
+        start = parse_offset_datetime(body.get("start"), "start")
+        end = parse_offset_datetime(body.get("end"), "end")
+        self._validate_range(start, end)
+        tz = self.settings.tz
+        return ProposalRequest(
+            client=client,
+            name=f"{client}{self.settings.suffix}",
+            start_wall=to_wall(start, tz),
+            end_wall=to_wall(end, tz),
+            reason=reason,
+            source=source,
+            raw=body,
+        )
+
+    def _validate_range(self, start: datetime, end: datetime) -> None:
+        now = self.now()
+        tz = self.settings.tz
+        max_duration = timedelta(minutes=self.settings.max_minutes)
+        clearance = timedelta(minutes=self.settings.clearance_minutes)
+        problem = None
+        if any(
+            v.second or v.microsecond
+            for v in (start, end, to_wall(start, tz), to_wall(end, tz))
+        ):
+            problem = "times must be whole minutes"
+        elif not start < end:
+            problem = "start must be before end"
+        elif not MIN_DURATION <= end - start <= max_duration:
+            problem = f"duration must be 1-{self.settings.max_minutes} minutes"
+        elif end > now - timedelta(minutes=self.settings.min_age_minutes):
+            problem = (
+                f"end must be at least {self.settings.min_age_minutes} minutes "
+                "in the past"
+            )
+        elif start < now - timedelta(days=self.settings.max_age_days):
+            problem = f"start must be at most {self.settings.max_age_days} days ago"
+        elif (
+            is_ambiguous(start, tz)
+            or is_ambiguous(end, tz)
+            or crosses_offset_change(start - clearance, end + clearance, tz)
+        ):
+            problem = (
+                "range or its clearance band touches a DST change and cannot be "
+                "stored unambiguously"
+            )
+        if problem:
+            raise ProposalError(STATUS_BAD_REQUEST, "invalid_range", problem)
+
+    @staticmethod
+    def validate_idempotency_key(value: str | None) -> str:
+        if not value:
+            raise ProposalError(
+                STATUS_BAD_REQUEST,
+                "idempotency_key_required",
+                "Idempotency-Key header is required",
+            )
+        if not IDEMPOTENCY_KEY_PATTERN.fullmatch(value):
+            raise ProposalError(
+                STATUS_BAD_REQUEST,
+                "invalid_request",
+                "Idempotency-Key must be 1-128 characters of [A-Za-z0-9_.:-]",
+            )
+        return value
+
+    def validate_range_params(
+        self, from_raw: str | None, to_raw: str | None
+    ) -> tuple[datetime, datetime]:
+        if not from_raw or not to_raw:
+            raise ProposalError(
+                STATUS_BAD_REQUEST, "invalid_range", "fromTime and toTime are required"
+            )
+        start = parse_offset_datetime(from_raw, "fromTime")
+        end = parse_offset_datetime(to_raw, "toTime")
+        if not start < end or end - start > MAX_LIST_RANGE:
+            raise ProposalError(
+                STATUS_BAD_REQUEST,
+                "invalid_range",
+                "fromTime must be before toTime, at most 31 days apart",
+            )
+        return to_wall(start, self.settings.tz), to_wall(end, self.settings.tz)
+
+    # ------------------------------------------------------------ timeline I/O
+
+    def _day_start(self, wall: datetime) -> datetime:
+        boundary = self.settings.day_boundary_hour
+        shifted = wall - timedelta(hours=boundary)
+        return datetime.combine(shifted.date(), time(boundary))
+
+    def _window(self, start: datetime, end: datetime) -> tuple[datetime, datetime]:
+        return (
+            min(start - READ_MARGIN, self._day_start(start)),
+            max(end + READ_MARGIN, self._day_start(end) + timedelta(days=1)),
+        )
+
+    def _read(self, window: tuple[datetime, datetime]) -> list[TagActivity]:
+        return self._read_snapshot(window).activities
+
+    def _read_snapshot(self, window: tuple[datetime, datetime]) -> TimelineSnapshot:
+        frm, to = window
+        try:
+            payload = self._client().get_activities(
+                self._timeline_key,
+                wall_to_upstream(frm),
+                wall_to_upstream(to),
+                **self._deadline_kwargs(),
+            )
+        except ManicTimeAPIError as e:
+            raise ProposalError(
+                STATUS_BAD_GATEWAY,
+                "upstream_error",
+                "reading the Tags timeline failed",
+                upstream_status=e.status_code,
+            ) from e
+        except httpx.HTTPError as e:
+            raise ProposalError(
+                STATUS_BAD_GATEWAY, "upstream_error", "ManicTime unreachable"
+            ) from e
+        try:
+            snapshot = parse_timeline(payload)
+        except TimelineShapeError as e:
+            raise ProposalError(
+                STATUS_BAD_GATEWAY,
+                "upstream_error",
+                f"unexpected Tags timeline response: {e}",
+            ) from e
+        activities = snapshot.activities
+        ids = [a.activity_id for a in activities]
+        if len(ids) != len(set(ids)):
+            raise ProposalError(
+                STATUS_BAD_GATEWAY,
+                "upstream_error",
+                "Tags timeline returned duplicate activity ids",
+            )
+        return TimelineSnapshot(
+            [a for a in activities if a.overlaps(frm, to)], snapshot.last_change_id
+        )
+
+    def _read_back(self, window: tuple[datetime, datetime]) -> list[TagActivity]:
+        last_error: Exception | None = None
+        for _ in range(READ_BACK_ATTEMPTS):
+            try:
+                return self._read(window)
+            except ProposalError as e:
+                last_error = e
+            except Exception as e:
+                _logger.exception("Unexpected error during read-back")
+                last_error = e
+        if last_error is None:  # pragma: no cover - loop always runs
+            msg = "read-back did not run"
+            raise RuntimeError(msg)
+        raise last_error
+
+    def _json(self, activities: list[TagActivity]) -> list[dict]:
+        return [a.to_json(self.settings.tz) for a in activities]
+
+    def _context(
+        self, activities: list[TagActivity], start: datetime, end: datetime
+    ) -> list[dict]:
+        lo, hi = start - CONTEXT_MARGIN, end + CONTEXT_MARGIN
+        return self._json(
+            sorted(
+                (a for a in activities if a.overlaps(lo, hi) or lo <= a.start <= hi),
+                key=lambda a: (a.start, a.activity_id),
+            )
+        )
+
+    # ------------------------------------------------------------------ create
+
+    def create(
+        self, body: object, idempotency_key: str | None, *, role: str, dry_run: bool
+    ) -> Result:
+        with self._operation():
+            self.require_writes(dry_run=dry_run)
+            return self._create(body, idempotency_key, role=role, dry_run=dry_run)
+
+    def _create(
+        self, body: object, idempotency_key: str | None, *, role: str, dry_run: bool
+    ) -> Result:
+        action = "dry_run" if dry_run else "create"
+        raw = body if isinstance(body, dict) else {"_invalid_body": True}
+        try:
+            key = self.validate_idempotency_key(idempotency_key)
+            request = self._validate_create(body)
+            with self._write_lock():
+                self._locked_preflight(dry_run=dry_run)
+                return self._create_locked(request, key, role=role, dry_run=dry_run)
+        except ProposalError as e:
+            self.audit.append(
+                NewEntry(
+                    key_role=role,
+                    action=action,
+                    request=raw,
+                    result=e.code,
+                    idempotency_key=idempotency_key,
+                    upstream_status=e.upstream_status,
+                )
+            )
+            raise
+
+    def _create_locked(
+        self, request: ProposalRequest, key: str, *, role: str, dry_run: bool
+    ) -> Result:
+        if not dry_run:
+            replay = self.audit.find_idempotent_create(key)
+            if replay is not None:
+                return self._replay(replay, request)
+        window = self._window(request.start_wall, request.end_wall)
+        snapshot = self._read_snapshot(window)
+        last_change_id = _require_change_id(snapshot)
+        before = snapshot.activities
+        self._check_overlap(request, before)
+        self._check_quota(request, before)
+        if dry_run:
+            planned = TagActivity(
+                "(planned)", request.name, request.start_wall, request.end_wall
+            )
+            audit_id = self.audit.append(
+                self._entry(request, role=role, key=key, action="dry_run")
+            )
+            return Result(
+                200,
+                self._response(request, before, [*before, planned], audit_id=audit_id),
+            )
+        self._ensure_write_budget()
+        intent = NewEntry(
+            key_role=role,
+            action=ACTION_INTENT,
+            request={"op": "create"},
+            result="pending",
+            idempotency_key=key,
+            name=request.name,
+            start_wall=request.start_wall,
+            end_wall=request.end_wall,
+        )
+        with self._intent(intent):
+            return self._write_and_verify(
+                request,
+                key=key,
+                role=role,
+                before=before,
+                last_change_id=last_change_id,
+            )
+
+    def _replay(self, entry: AuditEntry, request: ProposalRequest) -> Result:
+        same = (
+            entry.name == request.name
+            and entry.start_wall == request.start_wall
+            and entry.end_wall == request.end_wall
+        )
+        if not same or entry.response is None:
+            raise ProposalError(
+                STATUS_CONFLICT,
+                "idempotency_conflict",
+                "Idempotency-Key was already used for a different proposal",
+            )
+        if entry.activity_id and self.audit.was_deleted(entry.activity_id):
+            raise ProposalError(
+                STATUS_CONFLICT,
+                "idempotency_conflict",
+                "the proposal created with this Idempotency-Key was deleted; "
+                "use a new Idempotency-Key to propose it again",
+            )
+        return Result(201, {**entry.response, "auditId": entry.audit_id}, replayed=True)
+
+    def _check_overlap(
+        self, request: ProposalRequest, activities: list[TagActivity]
+    ) -> None:
+        minutes = self.settings.clearance_minutes
+        clearance = timedelta(minutes=minutes)
+        lo, hi = request.start_wall - clearance, request.end_wall + clearance
+        conflicts = [a for a in activities if a.overlaps(lo, hi)]
+        if conflicts:
+            detail = "proposal overlaps existing tag activities"
+            if minutes:
+                detail += f" or lies within their {minutes}-minute clearance band"
+            raise ProposalError(
+                STATUS_CONFLICT,
+                "overlap",
+                detail,
+                conflicts=self._json(conflicts),
+            )
+
+    def _check_quota(
+        self, request: ProposalRequest, activities: list[TagActivity]
+    ) -> None:
+        quota = timedelta(minutes=self.settings.day_quota_minutes)
+        proposals = [a for a in activities if a.name.endswith(self.settings.suffix)]
+        day = self._day_start(request.start_wall)
+        while day < request.end_wall:
+            day_end = day + timedelta(days=1)
+            used = sum(
+                (_overlap(a.start, a.end, day, day_end) for a in proposals),
+                timedelta(),
+            )
+            new = _overlap(request.start_wall, request.end_wall, day, day_end)
+            if used + new > quota:
+                raise ProposalError(
+                    STATUS_CONFLICT,
+                    "day_quota",
+                    f"proposed time on {day.date()} would be "
+                    f"{(used + new).total_seconds() / 60:.0f} min "
+                    f"(quota {self.settings.day_quota_minutes} min)",
+                    conflicts=self._json(
+                        [p for p in proposals if p.overlaps(day, day_end)]
+                    ),
+                )
+            day = day_end
+
+    def _write_and_verify(
+        self,
+        request: ProposalRequest,
+        *,
+        key: str,
+        role: str,
+        before: list[TagActivity],
+        last_change_id: str,
+    ) -> Result:
+        write_error: Exception | None = None
+        created_id = None
+        try:
+            created = self._client().create_activity(
+                self._timeline_key,
+                request.name,
+                wall_to_upstream(request.start_wall),
+                int(request.duration.total_seconds()),
+                expected_last_change_id=last_change_id,
+                **self._deadline_kwargs(),
+            )
+            created_id = extract_created_id(created)
+        except (ManicTimeAPIError, httpx.HTTPError) as e:
+            write_error = e
+        except Exception as e:
+            # Unknown failure: the write may still have happened, so the
+            # read-back and rollback below run exactly as for an upstream error.
+            _logger.exception("Unexpected error from the create call")
+            write_error = e
+        finally:
+            self._clear_cache()
+
+        after = self._read_back_or_lock(request, "create read-back failed")
+        damage = self._damage(before, after, request.start_wall, request.end_wall)
+        # Ours: new activities with our exact name, plus whatever ManicTime said
+        # it created, whatever it is called now (e.g. a normalised name).
+        ours = [
+            a
+            for a in added_activities(before, after)
+            if a.name == request.name or a.activity_id == created_id
+        ]
+        matching = [
+            a
+            for a in ours
+            if a.start == request.start_wall
+            and a.end == request.end_wall
+            and a.name == request.name
+            and created_id in {None, a.activity_id}
+        ]
+        if write_error is None and not damage and len(ours) == len(matching) == 1:
+            new = matching[0]
+            body = self._response(request, before, after, activity_id=new.activity_id)
+            audit_id = self.audit.append(
+                self._entry(
+                    request,
+                    role=role,
+                    key=key,
+                    action="create",
+                    activity_id=new.activity_id,
+                    response=body,
+                )
+            )
+            return Result(201, {**body, "auditId": audit_id})
+
+        self._rollback(request, role=role, before=before, ours=ours, damage=damage)
+        ours_ids = {a.activity_id for a in ours}
+        if write_error is None and (
+            not ours or (created_id is not None and created_id not in ours_ids)
+        ):
+            # ManicTime accepted the create, but the activity it created was
+            # not seen (not yet visible, or stored differently), so it could
+            # not be rolled back: it may be on the timeline, unverified and
+            # unowned. Lock writes until an operator checks.
+            self._disable_writes(
+                "create accepted but not verified",
+                {"tag": request.name, "createdId": created_id},
+            )
+            raise ProposalError(
+                STATUS_BAD_GATEWAY,
+                "rollback_failed",
+                "ManicTime accepted the create, but the new activity could not be "
+                "found in the read-back; writes are disabled until an operator "
+                "checks the Tags timeline",
+                conflicts=self._json(damage + ours),
+            )
+        if write_error is not None and not damage and not ours:
+            if not _definitely_not_applied(write_error):
+                # The request may have been sent and committed after our
+                # read-backs (timeout, dropped connection, 5xx). Nothing is
+                # visible yet, but a late commit would be unverified and
+                # unowned, so lock writes until an operator checks.
+                self._disable_writes(
+                    "create outcome unknown",
+                    {"tag": request.name, "error": repr(write_error)},
+                )
+                raise ProposalError(
+                    STATUS_BAD_GATEWAY,
+                    "upstream_error",
+                    "the create call failed with an unknown outcome; writes are "
+                    "disabled until an operator checks the Tags timeline",
+                    upstream_status=getattr(write_error, "status_code", None),
+                )
+            raise ProposalError(
+                STATUS_BAD_GATEWAY,
+                "upstream_error",
+                "ManicTime rejected the write; nothing was changed",
+                upstream_status=getattr(write_error, "status_code", None),
+            )
+        raise ProposalError(
+            STATUS_BAD_GATEWAY,
+            "integrity_rollback",
+            "read-back did not match the request; the write was rolled back",
+            conflicts=self._json(damage + ours),
+        )
+
+    def _damage(
+        self,
+        before: list[TagActivity],
+        after: list[TagActivity],
+        start: datetime,
+        end: datetime,
+        *,
+        ignore_id: str | None = None,
+    ) -> list[TagActivity]:
+        """Changes near [start, end] (I5). Changes further away are logged only."""
+        near, far = changed_activities(
+            before, after, (start - NEAR_MARGIN, end + NEAR_MARGIN)
+        )
+        if far:
+            # Not caused by the write as far as we can tell (another client
+            # editing the timeline), but worth an operator's look.
+            _logger.warning(
+                "Tags timeline changed outside the integrity window during a write: %s",
+                [(a.activity_id, a.name) for a in far],
+            )
+            self.audit.append(
+                NewEntry(
+                    key_role="system",
+                    action="far_change",
+                    request={"changed": self._json(far)},
+                    result="logged",
+                    start_wall=start,
+                    end_wall=end,
+                )
+            )
+        return [a for a in near if a.activity_id != ignore_id]
+
+    def _read_back_or_lock(
+        self, request: ProposalRequest, reason: str
+    ) -> list[TagActivity]:
+        window = self._window(request.start_wall, request.end_wall)
+        try:
+            return self._read_back(window)
+        except Exception as e:
+            self._disable_writes(reason, {"tag": request.name})
+            raise ProposalError(
+                STATUS_BAD_GATEWAY,
+                "rollback_failed",
+                f"{reason}; the Tags timeline state is unknown and writes are "
+                "disabled until an operator re-enables them",
+            ) from e
+
+    def _rollback(
+        self,
+        request: ProposalRequest,
+        *,
+        role: str,
+        before: list[TagActivity],
+        ours: list[TagActivity],
+        damage: list[TagActivity],
+    ) -> None:
+        """Delete only activities that appeared with our exact proposal name."""
+        for activity in ours:
+            try:
+                self._client().delete_activity(
+                    self._timeline_key, activity.activity_id, **self._deadline_kwargs()
+                )
+            except Exception:
+                _logger.warning("Rollback delete failed", exc_info=True)
+        self._clear_cache()
+        after = self._read_back_or_lock(request, "rollback read-back failed")
+        remaining = self._damage(before, after, request.start_wall, request.end_wall)
+        removed_ids = {a.activity_id for a in ours}
+        leftover = [
+            a
+            for a in added_activities(before, after)
+            if a.name == request.name or a.activity_id in removed_ids
+        ]
+        clean = not remaining and not leftover
+        self.audit.append(
+            NewEntry(
+                key_role=role,
+                action="rollback",
+                request={
+                    "removed": [a.activity_id for a in ours],
+                    "changedBeforeRollback": self._json(damage),
+                },
+                result=RESULT_SUCCESS if clean else "rollback_failed",
+                name=request.name,
+                start_wall=request.start_wall,
+                end_wall=request.end_wall,
+            )
+        )
+        if not clean:
+            conflicts = self._json(remaining + leftover)
+            self._disable_writes("rollback failed", {"conflicts": conflicts})
+            raise ProposalError(
+                STATUS_BAD_GATEWAY,
+                "rollback_failed",
+                "rollback could not restore the Tags timeline; writes are disabled "
+                "until an operator re-enables them",
+                conflicts=conflicts,
+            )
+
+    def _entry(  # noqa: PLR0913
+        self,
+        request: ProposalRequest,
+        *,
+        role: str,
+        key: str | None,
+        action: str,
+        activity_id: str | None = None,
+        response: dict | None = None,
+    ) -> NewEntry:
+        return NewEntry(
+            key_role=role,
+            action=action,
+            request=request.raw,
+            result=RESULT_SUCCESS,
+            idempotency_key=key,
+            activity_id=activity_id,
+            name=request.name,
+            start_wall=request.start_wall,
+            end_wall=request.end_wall,
+            response=response,
+        )
+
+    def _response(
+        self,
+        request: ProposalRequest,
+        before: list[TagActivity],
+        after: list[TagActivity],
+        *,
+        activity_id: str | None = None,
+        audit_id: int | None = None,
+    ) -> dict:
+        tz = self.settings.tz
+        body = {
+            "tag": request.name,
+            "start": from_wall(request.start_wall, tz).isoformat(),
+            "end": from_wall(request.end_wall, tz).isoformat(),
+            "before": self._context(before, request.start_wall, request.end_wall),
+            "after": self._context(after, request.start_wall, request.end_wall),
+        }
+        if activity_id is not None:
+            body["activityId"] = activity_id
+        if audit_id is not None:
+            body["auditId"] = audit_id
+        return body
+
+    # ------------------------------------------------------------------ delete
+
+    def delete_one(self, activity_id: str, *, role: str) -> dict:
+        with self._operation():
+            self.require_writes()
+            if not ACTIVITY_ID_PATTERN.fullmatch(activity_id):
+                raise ProposalError(
+                    STATUS_BAD_REQUEST, "invalid_request", "invalid activity id"
+                )
+            with self._write_lock():
+                self._locked_preflight(dry_run=False)
+                return self._delete_owned(activity_id, role=role)
+
+    def delete_range(
+        self, from_raw: str | None, to_raw: str | None, *, role: str
+    ) -> dict:
+        with self._operation():
+            self.require_writes()
+            return self._delete_range(from_raw, to_raw, role=role)
+
+    def _delete_range(
+        self, from_raw: str | None, to_raw: str | None, *, role: str
+    ) -> dict:
+        start, end = self.validate_range_params(from_raw, to_raw)
+        deleted: list[dict] = []
+        skipped: list[dict] = []
+        with self._write_lock():
+            self._locked_preflight(dry_run=False)
+            for entry in self.audit.owned_creates_in_range(start, end):
+                activity_id = entry.activity_id or ""
+                try:
+                    deleted.append(self._delete_owned(activity_id, role=role))
+                except ProposalError as e:
+                    if e.code in {"not_found", "not_owned"}:
+                        skipped.append({"activityId": activity_id, "reason": e.code})
+                        continue
+                    e.extra = {**e.extra, "deleted": deleted, "skipped": skipped}
+                    raise
+        return {"deleted": deleted, "skipped": skipped}
+
+    def _delete_owned(self, activity_id: str, *, role: str) -> dict:
+        entry = self.audit.owned_create(activity_id)
+        if entry is None or entry.start_wall is None or entry.end_wall is None:
+            raise self._delete_error(
+                role=role,
+                activity_id=activity_id,
+                entry=None,
+                status=STATUS_CONFLICT,
+                code="not_owned",
+                detail="activity was not created by this wrapper",
+            )
+        window = self._window(entry.start_wall, entry.end_wall)
+        snapshot = self._read_snapshot(window)
+        last_change_id = _require_change_id(snapshot)
+        before = snapshot.activities
+        target = next((a for a in before if a.activity_id == activity_id), None)
+        if target is None:
+            raise self._delete_error(
+                role=role,
+                activity_id=activity_id,
+                entry=entry,
+                status=STATUS_NOT_FOUND,
+                code="not_found",
+                detail="proposal no longer exists in ManicTime",
+            )
+        if target.name != entry.name:
+            raise self._delete_error(
+                role=role,
+                activity_id=activity_id,
+                entry=entry,
+                status=STATUS_CONFLICT,
+                code="not_owned",
+                detail="proposal was retagged by the user and is no longer a proposal",
+            )
+        self._ensure_write_budget()
+        intent = NewEntry(
+            key_role=role,
+            action=ACTION_INTENT,
+            request={"op": "delete"},
+            result="pending",
+            activity_id=target.activity_id,
+            name=target.name,
+            start_wall=target.start,
+            end_wall=target.end,
+        )
+        with self._intent(intent):
+            return self._delete_and_verify(
+                target,
+                entry,
+                role=role,
+                window=window,
+                before=before,
+                last_change_id=last_change_id,
+            )
+
+    def _delete_and_verify(  # noqa: PLR0913
+        self,
+        target: TagActivity,
+        entry: AuditEntry,
+        *,
+        role: str,
+        window: tuple[datetime, datetime],
+        before: list[TagActivity],
+        last_change_id: str,
+    ) -> dict:
+        upstream_status = None
+        write_error: Exception | None = None
+        try:
+            self._client().delete_activity(
+                self._timeline_key,
+                target.activity_id,
+                expected_last_change_id=last_change_id,
+                **self._deadline_kwargs(),
+            )
+        except ManicTimeAPIError as e:
+            write_error = e
+            upstream_status = e.status_code
+        except httpx.HTTPError as e:
+            write_error = e
+            upstream_status = 0
+        except Exception as e:
+            # Unknown failure: verify exactly as for an upstream error.
+            _logger.exception("Unexpected error from the delete call")
+            write_error = e
+            upstream_status = 0
+        finally:
+            self._clear_cache()
+        try:
+            after = self._read_back(window)
+        except Exception as e:
+            self._disable_writes(
+                "delete read-back failed", {"activityId": target.activity_id}
+            )
+            raise ProposalError(
+                STATUS_BAD_GATEWAY,
+                "rollback_failed",
+                "delete read-back failed; writes are disabled until an operator "
+                "re-enables them",
+            ) from e
+        others = self._damage(
+            before, after, target.start, target.end, ignore_id=target.activity_id
+        )
+        if others:
+            self._disable_writes(
+                "delete changed other activities", {"conflicts": self._json(others)}
+            )
+            raise self._delete_error(
+                role=role,
+                activity_id=target.activity_id,
+                entry=entry,
+                status=STATUS_BAD_GATEWAY,
+                code="integrity_failed",
+                detail="delete changed other activities; writes are disabled "
+                "until an operator re-enables them",
+                conflicts=self._json(others),
+            )
+        if any(a.activity_id == target.activity_id for a in after):
+            if write_error is None or not _definitely_not_applied(write_error):
+                # Accepted but not visible yet, or sent with an unknown outcome
+                # (timeout, dropped connection, 5xx): ManicTime may still apply
+                # it after our read-back. A late delete would remove the
+                # proposal without an audit row (and, if expectedLastChangeId
+                # is not enforced, possibly a tag the user promoted meanwhile),
+                # so lock writes until an operator checks.
+                accepted = write_error is None
+                self._disable_writes(
+                    "delete accepted but not verified"
+                    if accepted
+                    else "delete outcome unknown",
+                    {"activityId": target.activity_id, "error": repr(write_error)},
+                )
+                raise self._delete_error(
+                    role=role,
+                    activity_id=target.activity_id,
+                    entry=entry,
+                    status=STATUS_BAD_GATEWAY,
+                    code="upstream_error",
+                    detail=(
+                        "ManicTime accepted the delete, but the proposal is still there"
+                        if accepted
+                        else "the delete call failed with an unknown outcome"
+                    )
+                    + "; writes are disabled until an operator checks the Tags "
+                    "timeline",
+                    upstream_status=upstream_status,
+                )
+            raise self._delete_error(
+                role=role,
+                activity_id=target.activity_id,
+                entry=entry,
+                status=STATUS_BAD_GATEWAY,
+                code="upstream_error",
+                detail="ManicTime did not delete the proposal",
+                upstream_status=upstream_status,
+            )
+        audit_id = self.audit.append(
+            NewEntry(
+                key_role=role,
+                action="delete",
+                request={"activityId": target.activity_id},
+                result=RESULT_SUCCESS,
+                activity_id=target.activity_id,
+                name=target.name,
+                start_wall=target.start,
+                end_wall=target.end,
+                upstream_status=upstream_status,
+            )
+        )
+        return {**target.to_json(self.settings.tz), "auditId": audit_id}
+
+    def _delete_error(  # noqa: PLR0913
+        self,
+        *,
+        role: str,
+        activity_id: str,
+        entry: AuditEntry | None,
+        status: int,
+        code: str,
+        detail: str,
+        conflicts: list[dict] | None = None,
+        upstream_status: int | None = None,
+    ) -> ProposalError:
+        self.audit.append(
+            NewEntry(
+                key_role=role,
+                action="delete",
+                request={"activityId": activity_id},
+                result=code,
+                activity_id=activity_id,
+                name=entry.name if entry else None,
+                start_wall=entry.start_wall if entry else None,
+                end_wall=entry.end_wall if entry else None,
+                upstream_status=upstream_status,
+            )
+        )
+        return ProposalError(
+            status, code, detail, conflicts=conflicts, upstream_status=upstream_status
+        )
+
+    # -------------------------------------------------------------------- list
+
+    def list_proposals(self, from_raw: str | None, to_raw: str | None) -> dict:
+        start, end = self.validate_range_params(from_raw, to_raw)
+        activities = self._read((start - READ_MARGIN, end + READ_MARGIN))
+        by_id = {a.activity_id: a for a in activities}
+        proposals = {
+            a.activity_id: a
+            for a in activities
+            if a.name.endswith(self.settings.suffix) and a.overlaps(start, end)
+        }
+        owned = {
+            e.activity_id: e
+            for e in self.audit.owned_creates_in_range(start, end)
+            if e.activity_id
+        }
+        audit = self.audit.entries_for(sorted(set(proposals) | set(owned)))
+        tz = self.settings.tz
+        items = [
+            {
+                **activity.to_json(tz),
+                "owned": activity_id in owned,
+                "status": "active",
+                "audit": [e.to_json() for e in audit.get(activity_id, [])],
+            }
+            for activity_id, activity in proposals.items()
+        ]
+        for activity_id, entry in owned.items():
+            if activity_id in proposals or not entry.start_wall or not entry.end_wall:
+                continue
+            current = by_id.get(activity_id)
+            items.append(
+                {
+                    "activityId": activity_id,
+                    "tag": entry.name,
+                    "start": from_wall(entry.start_wall, tz).isoformat(),
+                    "end": from_wall(entry.end_wall, tz).isoformat(),
+                    "owned": True,
+                    "status": "promoted" if current else "gone",
+                    "currentTag": current.name if current else None,
+                    "audit": [e.to_json() for e in audit.get(activity_id, [])],
+                }
+            )
+        items.sort(key=lambda item: (item["start"], item["activityId"]))
+        return {"proposedTags": items}
+
+
+def _require_change_id(snapshot: TimelineSnapshot) -> str:
+    """Never write without optimistic concurrency (expectedLastChangeId)."""
+    if snapshot.last_change_id is None:
+        raise ProposalError(
+            STATUS_BAD_GATEWAY,
+            "upstream_error",
+            "ManicTime did not return a lastChangeId for the Tags timeline; "
+            "nothing was written",
+        )
+    return snapshot.last_change_id
+
+
+def _definitely_not_applied(error: Exception) -> bool:
+    """True only if the upstream write certainly did not take effect.
+
+    A 4xx answer (including the expectedLastChangeId conflict and a failed
+    re-login after a 401) or a connection that was never established. Timeouts,
+    dropped connections, 5xx answers and unparseable 2xx bodies are unknown.
+    """
+    if isinstance(error, ManicTimeAPIError):
+        return error.not_applied or 0 <= int(error.status_code) < HTTP_SERVER_ERROR
+    return isinstance(error, httpx.ConnectError | httpx.ConnectTimeout)
+
+
+def _overlap(start: datetime, end: datetime, lo: datetime, hi: datetime) -> timedelta:
+    return max(timedelta(), min(end, hi) - max(start, lo))
+
+
+def build_service(
+    env: Mapping[str, str] | None = None,
+    *,
+    read_api_key: str,
+    clear_cache: Callable[[], object],
+) -> ProposedTagService:
+    settings = ProposalSettings.from_env(env or os.environ, read_api_key)
+    if settings.problems:
+        _logger.info("Proposed-tag writes disabled: %s", "; ".join(settings.problems))
+    return ProposedTagService(settings, clear_cache=clear_cache)

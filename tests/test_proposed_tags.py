@@ -1,0 +1,1683 @@
+"""Proposed tags: acceptance cases T1-T15 plus safety edge cases.
+
+The fake upstream behaves like the ManicTime v3 Timeline API and stores Tags
+activities the way the real server does for this user: local wall-clock time
+labelled +00:00. With ``server_utc`` it instead behaves like a server that
+reads +00:00 as UTC and returns real offsets (the unverified prerequisite).
+"""
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+
+from app import create_app, proposed_tags
+from app.mt_client import ManicTimeAPIError, ManicTimeClient
+
+TZ = ZoneInfo("Europe/Berlin")
+TAGS_KEY = "tags-key"
+READ = {"X-API-Key": "test-api-key"}
+PROPOSE = {"X-API-Key": "test-propose-key"}
+NOW = datetime(2026, 11, 30, 12, 0, tzinfo=TZ)
+
+
+def wall(text: str) -> datetime:
+    return datetime.fromisoformat(text)
+
+
+class FakeUpstream:
+    """In-memory v3 Tags timeline with switches for misbehaviour."""
+
+    def __init__(self) -> None:
+        self.activities: dict[int, dict] = {}
+        self.next_id = 100
+        self.change = 1
+        self.tags = ["RidersDeal, :billable", "Sarto", "Intern"]
+        self.calls: list[tuple] = []
+        self.on_create = None  # callable(fake, new_id) to misbehave
+        self.fail_delete = False
+        self.shift_create = timedelta()
+        self.reject_create = False
+        self.user_tag = 0
+        # Server reads +00:00 as UTC and returns real Berlin offsets.
+        self.server_utc = False
+        # Server trims existing activities that a new one overlaps.
+        self.trim_overlaps = False
+
+    # helpers
+    def add(self, name: str, start: str, end: str) -> int:
+        self.next_id += 1
+        s, e = wall(start), wall(end)
+        self.activities[self.next_id] = {"name": name, "start": s, "end": e}
+        self.change += 1
+        return self.next_id
+
+    def snapshot(self) -> dict:
+        return {k: dict(v) for k, v in self.activities.items()}
+
+    @property
+    def last_change_id(self) -> str:
+        return f"{self.change},123"
+
+    def _to_wall(self, text: str) -> datetime:
+        parsed = wall(text)
+        if self.server_utc:
+            return parsed.astimezone(TZ).replace(tzinfo=None)
+        return parsed.replace(tzinfo=None)
+
+    def _from_wall(self, value: datetime) -> str:
+        if self.server_utc:
+            return value.replace(tzinfo=TZ).isoformat()
+        return value.isoformat() + "+00:00"
+
+    def entity(self, activity_id: int) -> dict:
+        a = self.activities[activity_id]
+        return {
+            "entityType": "activity",
+            "entityId": activity_id,
+            "values": {
+                "groupListId": 1,
+                "isActive": True,
+                "name": a["name"],
+                "timeInterval": {
+                    "start": self._from_wall(a["start"]),
+                    "duration": int((a["end"] - a["start"]).total_seconds()),
+                },
+            },
+        }
+
+    # read API
+    def check_health(self) -> bool:
+        return True
+
+    def get_timelines(self, **_kw) -> dict:
+        return {
+            "timelines": [
+                {"timelineKey": "apps", "schema": {"name": "ManicTime/Applications"}},
+                {"timelineKey": TAGS_KEY, "schema": {"name": "ManicTime/Tags"}},
+            ]
+        }
+
+    def get_tag_combinations(self, *, get_all: bool = False, **_kw) -> dict:
+        assert get_all
+        return {"tagCombinations": self.tags}
+
+    def get_activities(self, timeline_key: str, from_time: str, to_time: str, **_kw):
+        assert timeline_key == TAGS_KEY
+        frm, to = self._to_wall(from_time), self._to_wall(to_time)
+        entities = [
+            self.entity(activity_id)
+            for activity_id, a in self.activities.items()
+            if a["start"] < to and frm < a["end"]
+        ]
+        entities.append({"entityType": "group", "entityId": 1, "values": {}})
+        return {"lastChangeId": self.last_change_id, "entities": entities}
+
+    # write API
+    def create_activity(
+        self,
+        timeline_key,
+        name,
+        start,
+        duration,
+        *,
+        expected_last_change_id=None,
+        **_kw,
+    ):
+        self.calls.append(("create", timeline_key, name, start, duration))
+        assert timeline_key == TAGS_KEY
+        if self.reject_create:
+            raise ManicTimeAPIError(409, "conflict")
+        if expected_last_change_id not in {None, self.last_change_id}:
+            raise ManicTimeAPIError(409, "lastChangeId mismatch")
+        stored_start = self._to_wall(start) + self.shift_create
+        stored_end = stored_start + timedelta(seconds=duration)
+        if self.trim_overlaps:
+            for a in self.activities.values():
+                if a["start"] < stored_start < a["end"]:
+                    a["end"] = stored_start
+        new_id = self.add(name, stored_start.isoformat(), stored_end.isoformat())
+        if self.on_create:
+            self.on_create(self, new_id)
+        return {
+            "timelineKey": TAGS_KEY,
+            "lastChangeId": self.last_change_id,
+            "entities": [self.entity(new_id)],
+        }
+
+    def delete_activity(
+        self, timeline_key, activity_id, *, expected_last_change_id=None, **_kw
+    ):
+        self.calls.append(("delete", timeline_key, activity_id))
+        assert timeline_key == TAGS_KEY
+        if self.fail_delete:
+            raise ManicTimeAPIError(500, "boom")
+        if expected_last_change_id not in {None, self.last_change_id}:
+            raise ManicTimeAPIError(409, "lastChangeId mismatch")
+        self.activities.pop(int(activity_id), None)
+        self.change += 1
+        return {"entities": []}
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    values = {
+        "WRITE_ENABLED": "true",
+        "PROPOSE_API_KEY": "test-propose-key",
+        "TAGS_TIMELINE_KEY": TAGS_KEY,
+        "PROPOSED_CLIENTS": "RidersDeal,Sarto",
+        "AUDIT_DB_PATH": str(tmp_path / "audit.sqlite"),
+        # Most cases test exact edges; TestClearance covers the default band.
+        "PROPOSED_CLEARANCE_MINUTES": "0",
+    }
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    return values
+
+
+@pytest.fixture
+def fake():
+    upstream = FakeUpstream()
+    # KW 48 context: a billable user tag right before the 14:48 gap.
+    upstream.user_tag = upstream.add(
+        "RidersDeal, :billable", "2026-11-23T13:00:00", "2026-11-23T14:48:00"
+    )
+    return upstream
+
+
+@pytest.fixture
+def app(env, fake):
+    application = create_app()
+    application.config["TESTING"] = True
+    application.extensions["mt_client"] = fake
+    application.extensions["proposed_tags"].now = lambda: NOW
+    return application
+
+
+@pytest.fixture
+def client(app):
+    return app.test_client()
+
+
+def propose(http, *, key="k1", headers=PROPOSE, dry_run=False, **overrides):
+    body = {
+        "client": "RidersDeal",
+        "start": "2026-11-23T14:48:00+01:00",
+        "end": "2026-11-23T15:03:00+01:00",
+        "reason": "10 messages in the M2 chat, no tag",
+        "source": "timesheet-kw48",
+    }
+    body.update(overrides)
+    body = {k: v for k, v in body.items() if v is not None}
+    hdrs = dict(headers)
+    if key is not None:
+        hdrs["Idempotency-Key"] = key
+    url = "/api/proposed-tags" + ("?dryRun=true" if dry_run else "")
+    return http.post(url, json=body, headers=hdrs)
+
+
+def creates(fake):
+    return [c for c in fake.calls if c[0] == "create"]
+
+
+class TestCreate:
+    def test_t1_creates_proposal_at_wall_clock_time(self, client, fake):
+        response = propose(client)
+        assert response.status_code == 201, response.json
+        body = response.json
+        assert body["tag"] == "RidersDeal-proposed"
+        assert body["start"] == "2026-11-23T14:48:00+01:00"
+        assert body["end"] == "2026-11-23T15:03:00+01:00"
+        assert body["auditId"] >= 1
+        # Stored as Berlin wall-clock time labelled +00:00, not UTC.
+        assert creates(fake) == [
+            (
+                "create",
+                TAGS_KEY,
+                "RidersDeal-proposed",
+                "2026-11-23T14:48:00+00:00",
+                900,
+            )
+        ]
+        assert [a["tag"] for a in body["after"]] == [
+            "RidersDeal, :billable",
+            "RidersDeal-proposed",
+        ]
+        assert [a["tag"] for a in body["before"]] == ["RidersDeal, :billable"]
+
+    def test_utc_input_is_converted_to_local_wall_clock(self, client, fake):
+        response = propose(
+            client, start="2026-11-23T13:48:00Z", end="2026-11-23T14:03:00Z"
+        )
+        assert response.status_code == 201
+        assert creates(fake)[0][3] == "2026-11-23T14:48:00+00:00"
+
+    def test_t2_same_idempotency_key_returns_first_result(self, client, fake):
+        first = propose(client)
+        second = propose(client)
+        assert second.status_code == 201
+        assert second.json == first.json
+        assert second.headers["Idempotent-Replayed"] == "true"
+        assert len(creates(fake)) == 1
+
+    def test_reused_key_for_other_proposal_conflicts(self, client, fake):
+        propose(client)
+        response = propose(
+            client,
+            start="2026-11-23T16:00:00+01:00",
+            end="2026-11-23T16:10:00+01:00",
+        )
+        assert response.status_code == 409
+        assert response.json["error"] == "idempotency_conflict"
+        assert len(creates(fake)) == 1
+
+    @pytest.mark.parametrize(
+        "client_name",
+        ["RidersDeal, :billable", ":billable", "Intern", "Unknown", "ridersdeal", 5],
+    )
+    def test_t3_tag_not_allowed(self, client, fake, client_name):
+        response = propose(client, client=client_name)
+        assert response.status_code == 400
+        assert response.json["error"] == "tag_not_allowed"
+        assert creates(fake) == []
+
+    def test_unknown_field_rejected(self, client, fake):
+        response = propose(client, tag="RidersDeal, :billable")
+        assert response.status_code == 400
+        assert response.json["error"] == "invalid_request"
+        assert creates(fake) == []
+
+    @pytest.mark.parametrize(
+        ("start", "end"),
+        [
+            ("2026-11-23T14:47:00+01:00", "2026-11-23T15:00:00+01:00"),
+            ("2026-11-23T14:00:00+01:00", "2026-11-23T14:49:00+01:00"),
+        ],
+    )
+    def test_t4_overlap_with_user_tag(self, client, fake, start, end):
+        before = fake.snapshot()
+        response = propose(client, start=start, end=end)
+        assert response.status_code == 409
+        assert response.json["error"] == "overlap"
+        assert response.json["conflicts"][0]["tag"] == "RidersDeal, :billable"
+        assert fake.snapshot() == before
+
+    def test_t4_overlap_with_other_proposal(self, client, fake):
+        fake.add("Sarto-proposed", "2026-11-23T15:00:00", "2026-11-23T15:10:00")
+        response = propose(client)
+        assert response.status_code == 409
+        assert response.json["error"] == "overlap"
+        assert creates(fake) == []
+
+    def test_t5_touching_edges_allowed(self, client):
+        # The fixture's user tag ends exactly at 14:48.
+        assert propose(client).status_code == 201
+
+    @pytest.mark.parametrize(
+        ("start", "end"),
+        [
+            ("2026-11-23T10:00:00+01:00", "2026-11-23T13:00:00+01:00"),  # 3 h
+            ("2026-11-15T10:00:00+01:00", "2026-11-15T10:15:00+01:00"),  # 15 d
+            ("2026-11-30T11:50:00+01:00", "2026-11-30T12:10:00+01:00"),  # future
+            ("2026-11-23T15:00:00+01:00", "2026-11-23T15:00:30+01:00"),  # < 1 min
+            ("2026-11-23T15:10:00+01:00", "2026-11-23T15:00:00+01:00"),  # reversed
+            ("2026-11-23T15:00:00", "2026-11-23T15:10:00"),  # no offset
+            ("yesterday", "2026-11-23T15:10:00+01:00"),
+        ],
+    )
+    def test_t8_invalid_range(self, client, fake, start, end):
+        response = propose(client, start=start, end=end)
+        assert response.status_code == 400
+        assert response.json["error"] == "invalid_range"
+        assert creates(fake) == []
+
+    def test_t9_day_quota(self, client, fake):
+        fake.add("Sarto-proposed", "2026-11-23T08:00:00", "2026-11-23T08:25:00")
+        fake.add("Sarto-proposed", "2026-11-23T09:00:00", "2026-11-23T09:25:00")
+        response = propose(
+            client,
+            start="2026-11-23T16:00:00+01:00",
+            end="2026-11-23T16:25:00+01:00",
+        )
+        assert response.status_code == 409
+        assert response.json["error"] == "day_quota"
+        assert creates(fake) == []
+
+    def test_quota_uses_04_00_day_boundary(self, client, fake):
+        # 50 min proposed before 04:00 belongs to the previous local day.
+        fake.add("Sarto-proposed", "2026-11-23T03:00:00", "2026-11-23T03:50:00")
+        assert propose(client).status_code == 201
+
+    @pytest.mark.parametrize("reason", [None, "", "   ", "x" * 501, 42])
+    def test_reason_required(self, client, fake, reason):
+        response = propose(client, reason=reason)
+        assert response.status_code == 400
+        assert response.json["error"] == "reason_required"
+
+    def test_idempotency_key_required(self, client, fake):
+        response = propose(client, key=None)
+        assert response.status_code == 400
+        assert response.json["error"] == "idempotency_key_required"
+        assert creates(fake) == []
+
+    def test_dry_run_writes_nothing(self, client, fake):
+        before = fake.snapshot()
+        response = propose(client, dry_run=True)
+        assert response.status_code == 200
+        assert "activityId" not in response.json
+        assert response.json["after"][-1]["tag"] == "RidersDeal-proposed"
+        assert fake.snapshot() == before
+        assert creates(fake) == []
+
+    def test_t15_dst_repeated_hour_rejected(self, app, client, fake):
+        app.extensions["proposed_tags"].now = lambda: datetime(
+            2026, 10, 26, 12, 0, tzinfo=TZ
+        )
+        response = propose(
+            client,
+            start="2026-10-25T02:10:00+02:00",
+            end="2026-10-25T02:40:00+02:00",
+        )
+        assert response.status_code == 400
+        assert response.json["error"] == "invalid_range"
+        assert "DST" in response.json["detail"]
+
+    def test_t15_range_across_dst_change_rejected(self, app, client):
+        app.extensions["proposed_tags"].now = lambda: datetime(
+            2026, 10, 26, 12, 0, tzinfo=TZ
+        )
+        response = propose(
+            client,
+            start="2026-10-25T01:30:00+02:00",
+            end="2026-10-25T03:10:00+01:00",
+        )
+        assert response.status_code == 400
+        assert response.json["error"] == "invalid_range"
+
+    def test_sends_last_change_id(self, client, fake):
+        # Timeline changes between our read and our write -> server rejects.
+        original = fake.get_activities
+
+        def racing_read(*args, **kw):
+            result = original(*args, **kw)
+            if not creates(fake):
+                fake.change += 1  # simulate a concurrent client sync
+            return result
+
+        fake.get_activities = racing_read
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "upstream_error"
+        assert len(fake.activities) == 1
+
+
+class TestIntegrity:
+    def test_wrong_stored_time_is_rolled_back(self, client, fake):
+        fake.shift_create = timedelta(hours=1)  # time zone conversion bug
+        before = fake.snapshot()
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "integrity_rollback"
+        assert fake.snapshot() == before
+        # Writes stay enabled after a clean rollback.
+        fake.shift_create = timedelta()
+        assert propose(client, key="k2").status_code == 201
+
+    def test_t6_trimmed_user_tag_cannot_be_restored(self, client, fake):
+        """Upstream trims a neighbour: our proposal is removed, but the user tag
+        cannot be restored without writing a user tag, so writes lock."""
+
+        def trim(upstream, _new_id):
+            upstream.activities[upstream.user_tag]["end"] = wall("2026-11-23T14:40")
+
+        fake.on_create = trim
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "rollback_failed"
+        assert "RidersDeal-proposed" not in {
+            a["name"] for a in fake.activities.values()
+        }
+        # No update call exists: the user tag was never written by the wrapper.
+        assert {c[0] for c in fake.calls} == {"create", "delete"}
+        locked = propose(client, key="k2", start="2026-11-23T16:00:00+01:00",
+                         end="2026-11-23T16:10:00+01:00")  # fmt: skip
+        assert locked.status_code == 403
+        assert locked.json["error"] == "writes_disabled"
+
+    def test_t7_failed_rollback_disables_writes(self, app, client, fake, env):
+        fake.shift_create = timedelta(hours=1)
+        fake.fail_delete = True
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "rollback_failed"
+        flag = app.extensions["proposed_tags"].settings.disabled_flag_path
+        assert json.loads(flag.read_text())["reason"] == "rollback failed"
+
+        # Persists across a restart until an operator removes the flag.
+        restarted = create_app()
+        restarted.extensions["mt_client"] = fake
+        restarted.extensions["proposed_tags"].now = lambda: NOW
+        again = propose(restarted.test_client(), key="k2")
+        assert again.status_code == 403
+        assert again.json["error"] == "writes_disabled"
+        health = restarted.test_client().get("/health?deep=true")
+        assert health.json["writes"] == {"enabled": False, "reason": "operator_lock"}
+
+    def test_upstream_rejection_changes_nothing(self, client, fake):
+        fake.reject_create = True
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "upstream_error"
+        assert len(fake.activities) == 1
+
+    def test_unparseable_timeline_fails_closed(self, client, fake):
+        fake.get_activities = lambda *_, **__: {
+            "entities": [{"entityType": "activity"}]
+        }
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "upstream_error"
+        assert creates(fake) == []
+
+
+class TestDelete:
+    def create(self, http, key="k1", **kw) -> str:
+        response = propose(http, key=key, **kw)
+        assert response.status_code == 201, response.json
+        return response.json["activityId"]
+
+    def test_deletes_owned_proposal(self, client, fake):
+        activity_id = self.create(client)
+        response = client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert response.status_code == 200
+        assert int(activity_id) not in fake.activities
+        assert fake.user_tag in fake.activities
+
+    def test_t10_user_tag_is_not_owned(self, client, fake):
+        before = fake.snapshot()
+        response = client.delete(f"/api/proposed-tags/{fake.user_tag}", headers=PROPOSE)
+        assert response.status_code == 409
+        assert response.json["error"] == "not_owned"
+        assert fake.snapshot() == before
+        assert not [c for c in fake.calls if c[0] == "delete"]
+
+    def test_unowned_proposal_is_not_owned(self, client, fake):
+        other = fake.add("Sarto-proposed", "2026-11-23T16:00:00", "2026-11-23T16:10:00")
+        response = client.delete(f"/api/proposed-tags/{other}", headers=PROPOSE)
+        assert response.status_code == 409
+        assert other in fake.activities
+
+    def test_t11_retagged_proposal_is_not_owned(self, client, fake):
+        activity_id = self.create(client)
+        fake.activities[int(activity_id)]["name"] = "RidersDeal, :billable"
+        before = fake.snapshot()
+        response = client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert response.status_code == 409
+        assert response.json["error"] == "not_owned"
+        assert fake.snapshot() == before
+
+    def test_gone_proposal_is_not_found(self, client, fake):
+        activity_id = self.create(client)
+        del fake.activities[int(activity_id)]
+        response = client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert response.status_code == 404
+        assert response.json["error"] == "not_found"
+
+    def test_deleted_proposal_cannot_be_deleted_twice(self, client):
+        activity_id = self.create(client)
+        client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        response = client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert response.status_code == 409
+
+    def test_t12_range_delete_only_removes_owned(self, client, fake):
+        a = self.create(client)
+        b = self.create(
+            client,
+            key="k2",
+            client="Sarto",
+            start="2026-11-23T16:00:00+01:00",
+            end="2026-11-23T16:10:00+01:00",
+        )
+        foreign = fake.add(
+            "Sarto-proposed", "2026-11-23T17:00:00", "2026-11-23T17:05:00"
+        )
+        user_after = fake.add("Intern", "2026-11-23T18:00:00", "2026-11-23T19:00:00")
+        users_before = {
+            k: v for k, v in fake.snapshot().items() if k in {fake.user_tag, user_after}
+        }
+        response = client.delete(
+            "/api/proposed-tags?fromTime=2026-11-23T00:00:00%2B01:00"
+            "&toTime=2026-11-24T00:00:00%2B01:00",
+            headers=PROPOSE,
+        )
+        assert response.status_code == 200
+        assert sorted(d["activityId"] for d in response.json["deleted"]) == sorted(
+            [a, b]
+        )
+        assert foreign in fake.activities
+        assert {
+            k: v for k, v in fake.snapshot().items() if k in users_before
+        } == users_before
+
+    def test_delete_that_changes_others_locks_writes(self, client, fake):
+        activity_id = self.create(client)
+        original = fake.delete_activity
+
+        def greedy(timeline_key, target, **kw):
+            original(timeline_key, target, **kw)
+            fake.activities[fake.user_tag]["end"] = wall("2026-11-23T14:00")
+
+        fake.delete_activity = greedy
+        response = client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert response.status_code == 502
+        assert response.json["error"] == "integrity_failed"
+        assert propose(client, key="k9").json["error"] == "writes_disabled"
+
+
+class TestAccess:
+    def test_t13_read_key_forbidden_on_writes(self, client, fake):
+        assert propose(client, headers=READ).json["error"] == "role_forbidden"
+        assert propose(client, headers=READ).status_code == 403
+        assert client.delete("/api/proposed-tags/1", headers=READ).status_code == 403
+        assert creates(fake) == []
+
+    def test_missing_key_unauthorized(self, client):
+        assert propose(client, headers={}).status_code == 401
+
+    def test_t13_write_enabled_false(self, env, monkeypatch, fake):
+        monkeypatch.setenv("WRITE_ENABLED", "false")
+        application = create_app()
+        application.extensions["mt_client"] = fake
+        response = propose(application.test_client())
+        assert response.status_code == 403
+        assert response.json["error"] == "writes_disabled"
+        assert creates(fake) == []
+
+    def test_propose_key_equal_to_read_key_disables_writes(
+        self, env, monkeypatch, fake
+    ):
+        monkeypatch.setenv("PROPOSE_API_KEY", "test-api-key")
+        application = create_app()
+        application.extensions["mt_client"] = fake
+        response = propose(application.test_client(), headers=READ)
+        assert response.status_code == 403
+
+    def test_client_missing_from_tags_disables_writes(self, client, fake):
+        fake.tags = ["Sarto"]
+        response = propose(client)
+        assert response.status_code == 403
+        assert response.json["error"] == "writes_disabled"
+        assert "RidersDeal" in response.json["detail"]
+
+    def test_non_tags_timeline_disables_writes(self, env, monkeypatch, fake):
+        monkeypatch.setenv("TAGS_TIMELINE_KEY", "apps")
+        application = create_app()
+        application.extensions["mt_client"] = fake
+        response = propose(application.test_client())
+        assert response.status_code == 403
+        assert "not a Tags timeline" in response.json["detail"]
+
+    @pytest.mark.parametrize("method", ["put", "patch"])
+    def test_t14_put_and_patch_not_allowed(self, client, method):
+        for path in ("/api/proposed-tags", "/api/proposed-tags/1"):
+            assert getattr(client, method)(path, headers=PROPOSE).status_code == 405
+
+    def test_other_endpoints_stay_read_only(self, client):
+        assert client.post("/api/timelines", headers=PROPOSE).status_code == 405
+
+    def test_propose_key_can_read(self, client, fake):
+        fake.get_timelines = lambda: {"timelines": []}
+        assert client.get("/api/timelines", headers=PROPOSE).status_code == 200
+
+    def test_write_rate_limit(self, client):
+        statuses = [propose(client, key=None).status_code for _ in range(11)]
+        assert statuses[:10] == [400] * 10
+        assert statuses[10] == 429
+
+
+class TestList:
+    def test_lists_proposals_with_offsets_and_audit(self, client, fake):
+        created = propose(client).json["activityId"]
+        foreign = fake.add(
+            "Sarto-proposed", "2026-11-23T17:00:00", "2026-11-23T17:05:00"
+        )
+        response = client.get(
+            "/api/proposed-tags?fromTime=2026-11-23T00:00:00%2B01:00"
+            "&toTime=2026-11-24T00:00:00%2B01:00",
+            headers=READ,
+        )
+        assert response.status_code == 200
+        items = {i["activityId"]: i for i in response.json["proposedTags"]}
+        assert items[created]["owned"] is True
+        assert items[created]["start"] == "2026-11-23T14:48:00+01:00"
+        assert items[created]["audit"][0]["action"] == "create"
+        assert items[str(foreign)]["owned"] is False
+        assert str(fake.user_tag) not in items
+
+    def test_reports_promoted_and_gone(self, client, fake):
+        promoted = propose(client).json["activityId"]
+        gone = propose(
+            client,
+            key="k2",
+            start="2026-11-23T16:00:00+01:00",
+            end="2026-11-23T16:10:00+01:00",
+        ).json["activityId"]
+        fake.activities[int(promoted)]["name"] = "RidersDeal, :billable"
+        del fake.activities[int(gone)]
+        response = client.get(
+            "/api/proposed-tags?fromTime=2026-11-23T00:00:00%2B01:00"
+            "&toTime=2026-11-24T00:00:00%2B01:00",
+            headers=READ,
+        )
+        items = {i["activityId"]: i for i in response.json["proposedTags"]}
+        assert items[promoted]["status"] == "promoted"
+        assert items[gone]["status"] == "gone"
+
+    def test_requires_range(self, client):
+        response = client.get("/api/proposed-tags", headers=READ)
+        assert response.status_code == 400
+
+
+class TestAuditLog:
+    def test_audit_log_is_append_only(self, app, client):
+        propose(client)
+        path = app.extensions["proposed_tags"].settings.audit_db_path
+        conn = sqlite3.connect(path)
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("UPDATE audit SET result = 'x'")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("DELETE FROM audit")
+        conn.close()
+
+    def test_rejections_are_audited(self, app, client):
+        propose(client, client="Intern")
+        path = app.extensions["proposed_tags"].settings.audit_db_path
+        conn = sqlite3.connect(path)
+        rows = conn.execute("SELECT action, result FROM audit").fetchall()
+        conn.close()
+        assert rows == [("create", "tag_not_allowed")]
+
+
+def lock_flag(application):
+    return application.extensions["proposed_tags"].settings.disabled_flag_path
+
+
+def make_app(fake):
+    """A fresh app (as after a restart) wired to the fake upstream."""
+    application = create_app()
+    application.extensions["mt_client"] = fake
+    application.extensions["proposed_tags"].now = lambda: NOW
+    return application
+
+
+LATER = {"start": "2026-11-23T16:00:00+01:00", "end": "2026-11-23T16:10:00+01:00"}
+
+
+class TestUnexpectedErrors:
+    """Finding 2: any exception from a write call still gets verified."""
+
+    def test_non_api_exception_after_damaging_create_locks(self, client, fake):
+        original = fake.create_activity
+
+        def create(*args, **kw):
+            original(*args, **kw)
+            fake.activities[fake.user_tag]["end"] = wall("2026-11-23T14:00")
+            raise json.JSONDecodeError("x", "<html>", 0)
+
+        fake.create_activity = create
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "rollback_failed"
+        assert "RidersDeal-proposed" not in {
+            a["name"] for a in fake.activities.values()
+        }
+        fake.create_activity = original
+        assert propose(client, key="k2", **LATER).json["error"] == "writes_disabled"
+
+    def test_non_api_exception_after_clean_create_rolls_back(self, client, fake):
+        original = fake.create_activity
+
+        def create(*args, **kw):
+            original(*args, **kw)
+            raise ValueError("unexpected")
+
+        fake.create_activity = create
+        before = fake.snapshot()
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "integrity_rollback"
+        assert fake.snapshot() == before
+        fake.create_activity = original
+        assert propose(client, key="k2", **LATER).status_code == 201
+
+    def test_non_api_exception_on_delete_is_verified(self, client, fake):
+        activity_id = propose(client).json["activityId"]
+        original = fake.delete_activity
+
+        def delete(*args, **kw):
+            original(*args, **kw)
+            raise KeyError("token")
+
+        fake.delete_activity = delete
+        response = client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert response.status_code == 200
+        assert int(activity_id) not in fake.activities
+
+    def test_unexpected_read_back_error_locks(self, client, fake):
+        original = fake.get_activities
+
+        def flaky(*args, **kw):
+            if creates(fake):
+                raise TypeError("broken")
+            return original(*args, **kw)
+
+        fake.get_activities = flaky
+        response = propose(client)
+        assert response.json["error"] == "rollback_failed"
+        fake.get_activities = original
+        assert propose(client, key="k2", **LATER).json["error"] == "writes_disabled"
+
+
+class TestLocks:
+    """Findings 3, 4 and 11: the lock holds even when persisting it fails."""
+
+    def test_flag_write_failure_keeps_writes_locked_in_memory(self, app, client, fake):
+        flag = lock_flag(app)
+        blocker = flag.with_name(flag.name + ".tmp")
+        blocker.mkdir()  # writing the flag file now raises OSError
+        fake.shift_create = timedelta(hours=1)
+        fake.fail_delete = True
+        assert propose(client).json["error"] == "rollback_failed"
+        assert not flag.exists()
+        fake.shift_create = timedelta()
+        fake.fail_delete = False
+        locked = propose(client, key="k2", **LATER)
+        assert locked.status_code == 403
+        assert locked.json["error"] == "writes_disabled"
+        health = client.get("/health?deep=true")
+        assert health.json["writes"] == {"enabled": False, "reason": "operator_lock"}
+        # The intent stayed open, so a restart locks again (now persisted).
+        assert app.extensions["proposed_tags"].audit.open_intents()
+        blocker.rmdir()
+        restarted = make_app(fake)
+        again = propose(restarted.test_client(), key="k3", **LATER)
+        assert again.json["error"] == "writes_disabled"
+        assert "interrupted" in json.loads(flag.read_text())["reason"]
+        assert len(creates(fake)) == 1
+
+    def test_unwritable_storage_disables_writes(self, env, fake, tmp_path, monkeypatch):
+        monkeypatch.setenv("AUDIT_DB_PATH", str(tmp_path / "missing" / "a.sqlite"))
+        http = make_app(fake).test_client()
+        assert propose(http).json["error"] == "writes_disabled"
+        assert propose(http, dry_run=True).json["error"] == "writes_disabled"
+        health = http.get("/health?deep=true")
+        assert health.json["writes"]["reason"] == "storage_unavailable"
+        assert creates(fake) == []
+
+    def test_interrupted_write_locks_writes(self, app, client, fake):
+        from app.audit import ACTION_INTENT, NewEntry
+
+        service = app.extensions["proposed_tags"]
+        # A worker killed between intent and outcome leaves only the intent.
+        service.audit.append(
+            NewEntry(
+                key_role="propose",
+                action=ACTION_INTENT,
+                request={"op": "create"},
+                result="pending",
+            )
+        )
+        response = propose(client)
+        assert response.status_code == 403
+        assert response.json["error"] == "writes_disabled"
+        assert creates(fake) == []
+        assert "interrupted" in json.loads(lock_flag(app).read_text())["reason"]
+        assert service.audit.open_intents() == []
+        # The operator checks the timeline and removes the flag.
+        lock_flag(app).unlink()
+        assert propose(client).status_code == 201
+
+    def test_every_write_closes_its_intent(self, app, client, fake):
+        activity_id = propose(client).json["activityId"]
+        client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        fake.shift_create = timedelta(hours=1)
+        propose(client, key="k2")
+        conn = sqlite3.connect(app.extensions["proposed_tags"].settings.audit_db_path)
+        rows = conn.execute(
+            "SELECT i.request, c.result FROM audit i JOIN audit c"
+            " ON c.intent_id = i.id WHERE i.action = 'intent' ORDER BY i.id"
+        ).fetchall()
+        conn.close()
+        assert [(json.loads(r)["op"], res) for r, res in rows] == [
+            ("create", "success"),
+            ("delete", "success"),
+            ("create", "integrity_rollback"),
+        ]
+
+    def test_lock_taken_while_waiting_is_respected(self, app, client, fake):
+        service = app.extensions["proposed_tags"]
+        original = service._write_lock
+
+        @contextmanager
+        def racing_lock():
+            with original():
+                # Another request locked writes while this one waited.
+                lock_flag(app).write_text("{}")
+                yield
+
+        service._write_lock = racing_lock
+        response = propose(client)
+        assert response.json["error"] == "writes_disabled"
+        assert creates(fake) == []
+
+    def test_no_write_without_time_to_verify(self, client, fake, monkeypatch):
+        monkeypatch.setattr(proposed_tags, "OPERATION_BUDGET_SECONDS", 10.0)
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "upstream_error"
+        assert creates(fake) == []
+        monkeypatch.setattr(proposed_tags, "OPERATION_BUDGET_SECONDS", 80.0)
+        assert propose(client, key="k2").status_code == 201
+
+
+class TestNearWindow:
+    """Finding 6: only changes near the proposal count as damage."""
+
+    def test_far_concurrent_edit_does_not_lock(self, client, fake):
+        far = fake.add("Intern", "2026-11-23T20:00:00", "2026-11-23T21:00:00")
+
+        def sync(upstream, _new_id):
+            upstream.activities[far]["end"] = wall("2026-11-23T21:30")
+
+        fake.on_create = sync
+        assert propose(client).status_code == 201
+        fake.on_create = None
+        assert propose(client, key="k2", **LATER).status_code == 201
+
+    def test_near_concurrent_edit_rolls_back(self, client, fake):
+        near = fake.add("Intern", "2026-11-23T15:30:00", "2026-11-23T15:45:00")
+
+        def sync(upstream, _new_id):
+            upstream.activities[near]["end"] = wall("2026-11-23T15:40")
+
+        fake.on_create = sync
+        response = propose(client)
+        # The user's own edit cannot be undone by the wrapper: writes lock.
+        assert response.json["error"] == "rollback_failed"
+
+    def test_far_edit_during_delete_does_not_lock(self, client, fake):
+        activity_id = propose(client).json["activityId"]
+        far = fake.add("Intern", "2026-11-23T20:00:00", "2026-11-23T21:00:00")
+        original = fake.delete_activity
+
+        def delete(*args, **kw):
+            original(*args, **kw)
+            fake.activities[far]["end"] = wall("2026-11-23T21:30")
+
+        fake.delete_activity = delete
+        response = client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert response.status_code == 200
+        fake.delete_activity = original
+        assert propose(client, key="k2", **LATER).status_code == 201
+
+
+class TestClearance:
+    """Findings 5 and 12: the clearance band (default 120 min)."""
+
+    @pytest.fixture
+    def banded(self, env, fake, monkeypatch):
+        monkeypatch.delenv("PROPOSED_CLEARANCE_MINUTES")
+        return make_app(fake).test_client()
+
+    def test_default_band_refuses_neighbour_within_two_hours(self, banded, fake):
+        response = propose(banded)  # starts where the user tag ends
+        assert response.status_code == 409
+        assert response.json["error"] == "overlap"
+        assert "120-minute clearance band" in response.json["detail"]
+        assert creates(fake) == []
+
+    def test_touching_band_edge_is_allowed(self, banded):
+        response = propose(
+            banded,
+            start="2026-11-23T16:48:00+01:00",
+            end="2026-11-23T17:00:00+01:00",
+        )
+        assert response.status_code == 201
+
+    def test_band_contains_a_utc_server_misplacement(self, banded, fake):
+        """A server reading +00:00 as UTC stores 1 h later and trims overlaps;
+        the band keeps the misplaced write away from user tags."""
+        fake.server_utc = True
+        fake.trim_overlaps = True
+        users = fake.snapshot()
+        response = propose(
+            banded,
+            start="2026-11-23T17:00:00+01:00",
+            end="2026-11-23T17:15:00+01:00",
+        )
+        assert response.status_code == 502
+        assert response.json["error"] == "integrity_rollback"
+        assert fake.snapshot() == users
+        assert propose(banded, key="k2", **LATER).json["error"] == "overlap"
+
+    def test_without_band_a_utc_server_damages_user_tags(self, client, fake):
+        fake.server_utc = True
+        fake.trim_overlaps = True
+        response = propose(
+            client,
+            start="2026-11-23T12:30:00+01:00",
+            end="2026-11-23T12:45:00+01:00",
+        )
+        assert response.json["error"] == "rollback_failed"
+
+    @pytest.mark.parametrize(("minutes", "status"), [("120", 400), ("0", 201)])
+    def test_band_across_dst_change_is_refused(
+        self, env, fake, monkeypatch, minutes, status
+    ):
+        monkeypatch.setenv("PROPOSED_CLEARANCE_MINUTES", minutes)
+        application = make_app(fake)
+        application.extensions["proposed_tags"].now = lambda: datetime(
+            2026, 10, 26, 12, 0, tzinfo=TZ
+        )
+        response = propose(
+            application.test_client(),
+            start="2026-10-25T03:30:00+01:00",
+            end="2026-10-25T03:45:00+01:00",
+        )
+        assert response.status_code == status
+        if status == 400:
+            assert response.json["error"] == "invalid_range"
+            assert "DST" in response.json["detail"]
+
+
+class TestFindings:
+    def test_replay_after_delete_conflicts(self, client, fake):
+        activity_id = propose(client).json["activityId"]
+        assert (
+            client.delete(
+                f"/api/proposed-tags/{activity_id}", headers=PROPOSE
+            ).status_code
+            == 200
+        )
+        response = propose(client)
+        assert response.status_code == 409
+        assert response.json["error"] == "idempotency_conflict"
+        assert "deleted" in response.json["detail"]
+        assert len(creates(fake)) == 1
+        assert propose(client, key="k-new").status_code == 201
+
+    def test_write_limit_is_shared(self, client):
+        posts = [propose(client, key=None).status_code for _ in range(5)]
+        deletes = [
+            client.delete("/api/proposed-tags/999", headers=PROPOSE).status_code
+            for _ in range(5)
+        ]
+        assert 429 not in posts + deletes
+        assert client.delete("/api/proposed-tags/999", headers=PROPOSE).status_code == (
+            429
+        )
+        assert propose(client).status_code == 429
+
+    def test_dry_run_allowed_with_kill_switch_off(self, env, fake, monkeypatch):
+        monkeypatch.setenv("WRITE_ENABLED", "false")
+        http = make_app(fake).test_client()
+        response = propose(http, dry_run=True)
+        assert response.status_code == 200, response.json
+        assert propose(http).json["error"] == "writes_disabled"
+        assert creates(fake) == []
+
+    @pytest.mark.parametrize(
+        "variant", ["operator_lock", "misconfigured", "upstream", "read_key"]
+    )
+    def test_dry_run_blocked_by_anything_else(self, env, fake, monkeypatch, variant):
+        monkeypatch.setenv("WRITE_ENABLED", "false")
+        headers = PROPOSE
+        if variant == "misconfigured":
+            monkeypatch.setenv("PROPOSED_CLIENTS", "")
+        if variant == "upstream":
+            fake.tags = ["Sarto"]
+        if variant == "read_key":
+            headers = READ
+        application = make_app(fake)
+        if variant == "operator_lock":
+            lock_flag(application).write_text("{}")
+        response = propose(application.test_client(), headers=headers, dry_run=True)
+        assert response.status_code == 403
+        expected = "role_forbidden" if variant == "read_key" else "writes_disabled"
+        assert response.json["error"] == expected
+
+    @pytest.mark.parametrize(
+        ("start", "end"),
+        [
+            ("2026-11-23T14:48:30+01:00", "2026-11-23T15:03:00+01:00"),
+            ("2026-11-23T14:48:00.500+01:00", "2026-11-23T15:03:00+01:00"),
+            ("2026-11-23T14:48:00+01:00", "2026-11-23T15:03:00.000001+01:00"),
+        ],
+    )
+    def test_times_must_be_whole_minutes(self, client, fake, start, end):
+        response = propose(client, start=start, end=end)
+        assert response.status_code == 400
+        assert response.json["error"] == "invalid_range"
+        assert "whole minutes" in response.json["detail"]
+        assert creates(fake) == []
+
+    @pytest.mark.parametrize(
+        "name",
+        ["PROPOSED_MAX_MINUTES", "PROPOSED_CLEARANCE_MINUTES", "DAY_BOUNDARY_HOUR"],
+    )
+    def test_bad_numeric_env_var_disables_writes_only(
+        self, env, fake, monkeypatch, name
+    ):
+        monkeypatch.setenv(name, "abc")
+        application = make_app(fake)  # must not crash: the read API stays up
+        http = application.test_client()
+        response = propose(http)
+        assert response.status_code == 403
+        assert f"{name} must be an integer" in response.json["detail"]
+        assert http.get("/health?deep=true").json["writes"]["reason"] == (
+            "misconfigured"
+        )
+        fake.get_timelines = lambda **_: {"timelines": []}
+        assert http.get("/api/timelines", headers=READ).status_code == 200
+
+    def test_failed_upstream_check_is_cached(self, app, client, fake, monkeypatch):
+        calls = []
+        original = fake.get_timelines
+
+        def counting(**kw):
+            calls.append(1)
+            return original(**kw)
+
+        fake.get_timelines = counting
+        fake.tags = ["Sarto"]
+        for _ in range(3):
+            client.get("/health?deep=true")
+        assert len(calls) == 1
+        monkeypatch.setattr(proposed_tags, "UPSTREAM_RETRY_SECONDS", 0.0)
+        fake.tags = ["RidersDeal", "Sarto"]
+        assert client.get("/health?deep=true").json["writes"]["enabled"] is True
+        assert len(calls) == 2
+
+    def test_empty_source_is_treated_as_absent(self, client):
+        assert propose(client, source="").status_code == 201
+
+    def test_list_without_audit_directory_is_503(
+        self, env, fake, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("AUDIT_DB_PATH", str(tmp_path / "missing" / "a.sqlite"))
+        response = (
+            make_app(fake)
+            .test_client()
+            .get(
+                "/api/proposed-tags?fromTime=2026-11-23T00:00:00%2B01:00"
+                "&toTime=2026-11-24T00:00:00%2B01:00",
+                headers=READ,
+            )
+        )
+        assert response.status_code == 503
+        assert response.json["error"] == "audit_unavailable"
+
+    def test_old_audit_schema_is_migrated(self, app, client):
+        path = app.extensions["proposed_tags"].settings.audit_db_path
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT"
+            " NULL, key_role TEXT NOT NULL, idempotency_key TEXT, action TEXT NOT"
+            " NULL, request TEXT NOT NULL, activity_id TEXT, name TEXT, start_wall"
+            " TEXT, end_wall TEXT, result TEXT NOT NULL, upstream_status INTEGER,"
+            " response TEXT)"
+        )
+        conn.commit()
+        conn.close()
+        assert propose(client).status_code == 201
+
+
+class FakeServer:
+    """httpx transport in front of FakeUpstream, so the real ManicTimeClient
+    (_request, auth, JSON handling) runs on the write path."""
+
+    BASE = "http://mt.test"
+
+    def __init__(self, upstream: FakeUpstream) -> None:
+        self.upstream = upstream
+        self.requests: list[tuple[str, str, dict | None]] = []
+        self.valid_token = "tok-1"
+        self.token_bodies: list[object] = []  # queued token responses
+        self.create_body: bytes | None = None  # override the create response
+        self.expire_at_post = False  # the token expires right before a POST
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        is_json = "json" in request.headers.get("Content-Type", "")
+        body = json.loads(request.content) if request.content and is_json else None
+        self.requests.append((request.method, request.url.path, body))
+        path = request.url.path
+        if path == "/api":
+            return httpx.Response(
+                200,
+                json={"links": [{"rel": "manictime/token", "href": f"{self.BASE}/t"}]},
+            )
+        if path == "/t":
+            return self.token()
+        if self.expire_at_post and request.method == "POST":
+            self.expire_at_post = False
+            self.valid_token = "tok-2"
+        if request.headers.get("Authorization") != f"Bearer {self.valid_token}":
+            return httpx.Response(401)
+        try:
+            return self.route(request, path, body)
+        except ManicTimeAPIError as e:
+            return httpx.Response(e.status_code, text=e.detail)
+
+    def token(self) -> httpx.Response:
+        if self.token_bodies:
+            return httpx.Response(200, json=self.token_bodies.pop(0))
+        return httpx.Response(200, json={"token": self.valid_token})
+
+    def route(self, request: httpx.Request, path: str, body) -> httpx.Response:
+        if request.method == "GET":
+            return self.read(request, path)
+        return self.write(request, path, body)
+
+    def read(self, request: httpx.Request, path: str) -> httpx.Response:
+        up = self.upstream
+        if path == "/api/timelines":
+            return httpx.Response(200, json=up.get_timelines())
+        if path == "/api/tagcombinationlist":
+            return httpx.Response(200, json=up.get_tag_combinations(get_all=True))
+        if path == f"/api/timelines/{TAGS_KEY}/activities":
+            params = request.url.params
+            return httpx.Response(
+                200,
+                json=up.get_activities(TAGS_KEY, params["fromTime"], params["toTime"]),
+            )
+        return httpx.Response(404)
+
+    def write(self, request: httpx.Request, path: str, body) -> httpx.Response:
+        up = self.upstream
+        activities = f"/api/timelines/{TAGS_KEY}/activities"
+        if request.content:
+            content_type = request.headers["Content-Type"]
+            assert content_type == "application/vnd.manictime.v3+json"
+        if request.method == "POST" and path == activities:
+            values = body["values"]
+            result = up.create_activity(
+                TAGS_KEY,
+                values["name"],
+                values["timeInterval"]["start"],
+                values["timeInterval"]["duration"],
+                expected_last_change_id=body.get("expectedLastChangeId"),
+            )
+            if self.create_body is not None:
+                return httpx.Response(200, content=self.create_body)
+            return httpx.Response(200, json=result)
+        if request.method == "DELETE" and path.startswith(activities + "/"):
+            up.delete_activity(
+                TAGS_KEY,
+                path.rsplit("/", 1)[1],
+                # Rollback deletes are sent without a body.
+                expected_last_change_id=(body or {}).get("expectedLastChangeId"),
+            )
+            return httpx.Response(200, json={"lastChangeId": up.last_change_id})
+        return httpx.Response(404)
+
+
+class TestRealClient:
+    """End-to-end through ManicTimeClient._request with an httpx transport."""
+
+    @pytest.fixture
+    def server(self, fake):
+        return FakeServer(fake)
+
+    @pytest.fixture
+    def real(self, app, server):
+        mt = ManicTimeClient(FakeServer.BASE, "user", "pass")
+        mt._http = httpx.Client(transport=httpx.MockTransport(server.handle))
+        app.extensions["mt_client"] = mt
+        return app.test_client()
+
+    def test_create_and_delete(self, real, server, fake):
+        response = propose(real)
+        assert response.status_code == 201, response.json
+        activity_id = response.json["activityId"]
+        deleted = real.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert deleted.status_code == 200, deleted.json
+        _, path, body = next(r for r in server.requests if r[0] == "DELETE")
+        assert path.endswith(f"/activities/{activity_id}")
+        # The body carries the lastChangeId of the pre-read (one change ago).
+        assert body == {"expectedLastChangeId": f"{fake.change - 1},123"}
+        assert int(activity_id) not in fake.activities
+
+    def test_non_json_create_response_is_rolled_back(self, real, server, fake):
+        server.create_body = b"<html>OK</html>"
+        before = fake.snapshot()
+        response = propose(real)
+        assert response.status_code == 502
+        assert response.json["error"] == "integrity_rollback"
+        assert fake.snapshot() == before
+        server.create_body = None
+        assert propose(real, key="k2").status_code == 201
+
+    def test_401_on_post_reauthenticates_once(self, real, server, fake):
+        server.expire_at_post = True
+        response = propose(real)
+        assert response.status_code == 201, response.json
+        posts = [r for r in server.requests if r[0] == "POST" and r[1] != "/t"]
+        assert len(posts) == 2  # rejected with 401, then accepted
+        assert len(creates(fake)) == 1
+
+    def test_bad_token_response_on_reauth_writes_nothing(self, real, server, fake):
+        server.expire_at_post = True
+        # Initial login works; the re-login after the POST's 401 is malformed.
+        server.token_bodies = [{"token": "tok-1"}, {"access_token": "nope"}]
+        response = propose(real)
+        assert response.status_code == 502
+        assert response.json["error"] == "upstream_error"
+        assert creates(fake) == []
+        assert propose(real, key="k2").status_code == 201
+
+
+class TestUnknownOutcome:
+    """Review round 2: an unknown write outcome must lock writes."""
+
+    def test_worker_abort_during_read_back_leaves_intent_open(self, app, client, fake):
+        # gunicorn aborts a timed-out worker with sys.exit() wherever it is.
+        original = fake.get_activities
+        reads = {"n": 0}
+
+        def aborting_read(*args, **kwargs):
+            reads["n"] += 1
+            if reads["n"] >= 2:  # 1 = pre-read, 2 = read-back after the write
+                raise SystemExit(1)
+            return original(*args, **kwargs)
+
+        fake.get_activities = aborting_read
+        with pytest.raises(SystemExit):
+            propose(client)
+        service = app.extensions["proposed_tags"]
+        assert service.audit.open_intents()
+
+        fake.get_activities = original
+        response = propose(
+            client,
+            key="k2",
+            start="2026-11-24T14:48:00+01:00",
+            end="2026-11-24T15:03:00+01:00",
+        )
+        assert response.status_code == 403
+        assert response.json["error"] == "writes_disabled"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.ReadTimeout("slow"),
+            httpx.RemoteProtocolError("dropped"),
+            ManicTimeAPIError(500, "server error"),
+            ManicTimeAPIError(502, "not JSON"),
+        ],
+    )
+    def test_unknown_create_outcome_locks_writes(self, app, client, fake, error):
+        original = fake.create_activity
+        pending = {}
+
+        def slow_create(*args, **kwargs):
+            pending["call"] = (args, kwargs)
+            raise error
+
+        fake.create_activity = slow_create
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "upstream_error"
+        assert "unknown outcome" in response.json["detail"]
+        assert app.extensions["proposed_tags"].write_status()[0] is False
+
+        # The server commits late; no further write gets through.
+        fake.create_activity = original
+        args, kwargs = pending["call"]
+        original(*args, **kwargs)
+        response = propose(
+            client,
+            key="k2",
+            start="2026-11-24T14:48:00+01:00",
+            end="2026-11-24T15:03:00+01:00",
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.ConnectError("refused"),
+            httpx.ConnectTimeout("no route"),
+            ManicTimeAPIError(409, "lastChangeId mismatch"),
+        ],
+    )
+    def test_definite_rejection_keeps_writes_enabled(self, app, client, fake, error):
+        def rejecting_create(*_args, **_kwargs):
+            raise error
+
+        fake.create_activity = rejecting_create
+        response = propose(client)
+        assert response.status_code == 502
+        assert "nothing was changed" in response.json["detail"]
+        assert app.extensions["proposed_tags"].write_status()[0] is True
+
+
+class TestReviewRound2:
+    @pytest.fixture
+    def no_change_id(self, fake):
+        original = fake.get_activities
+
+        def without_change_id(*args, **kw):
+            payload = original(*args, **kw)
+            payload.pop("lastChangeId")
+            return payload
+
+        fake.get_activities = without_change_id
+
+    def test_create_refused_without_last_change_id(self, client, fake, no_change_id):
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "upstream_error"
+        assert "lastChangeId" in response.json["detail"]
+        assert creates(fake) == []
+
+    def test_dry_run_reports_missing_last_change_id(self, client, fake, no_change_id):
+        response = propose(client, dry_run=True)
+        assert response.status_code == 502
+        assert "lastChangeId" in response.json["detail"]
+
+    def test_delete_refused_without_last_change_id(self, client, fake):
+        activity_id = propose(client).json["activityId"]
+        original = fake.get_activities
+
+        def without_change_id(*args, **kw):
+            payload = original(*args, **kw)
+            payload.pop("lastChangeId")
+            return payload
+
+        fake.get_activities = without_change_id
+        response = client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert response.status_code == 502
+        assert "lastChangeId" in response.json["detail"]
+        assert int(activity_id) in fake.activities
+        assert [c for c in fake.calls if c[0] == "delete"] == []
+
+    def test_activity_id_with_trailing_newline_rejected(self, client, fake):
+        activity_id = propose(client).json["activityId"]
+        response = client.delete(
+            f"/api/proposed-tags/{activity_id}%0A", headers=PROPOSE
+        )
+        assert response.status_code == 400
+        assert response.json["error"] == "invalid_request"
+        assert int(activity_id) in fake.activities
+
+    def test_list_without_tags_timeline_is_503(self, env, monkeypatch, fake):
+        monkeypatch.delenv("TAGS_TIMELINE_KEY")
+        application = create_app()
+        application.extensions["mt_client"] = fake
+        response = application.test_client().get(
+            "/api/proposed-tags",
+            query_string={
+                "fromTime": "2026-11-23T00:00:00+01:00",
+                "toTime": "2026-11-24T00:00:00+01:00",
+            },
+            headers=READ,
+        )
+        assert response.status_code == 503
+        assert response.json["error"] == "not_configured"
+
+
+class TestUnverifiedCreate:
+    """ManicTime accepts a create, but the read-back does not show it as ours."""
+
+    def test_hidden_new_activity_locks_writes(self, app, client, fake):
+        # The new activity exists but is not yet visible to reads.
+        hidden: set[int] = set()
+        original = fake.get_activities
+
+        def lagging_read(*args, **kw):
+            payload = original(*args, **kw)
+            payload["entities"] = [
+                e for e in payload["entities"] if e["entityId"] not in hidden
+            ]
+            return payload
+
+        fake.get_activities = lagging_read
+        fake.on_create = lambda _upstream, new_id: hidden.add(new_id)
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "rollback_failed"
+        assert app.extensions["proposed_tags"].write_status()[1] == "operator_lock"
+        # A retry with a new key cannot add a second unverified proposal.
+        retry = propose(client, key="k2")
+        assert retry.status_code == 403
+        assert retry.json["error"] == "writes_disabled"
+        assert len(creates(fake)) == 1
+
+    def test_renamed_new_activity_is_rolled_back_by_id(self, app, client, fake):
+        def rename(upstream, new_id):
+            upstream.activities[new_id]["name"] = "RidersDeal-Proposed"
+
+        fake.on_create = rename
+        before = fake.snapshot()
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "integrity_rollback"
+        assert fake.snapshot() == before
+        assert app.extensions["proposed_tags"].write_status()[0] is True
+
+    def test_renamed_activity_that_survives_rollback_locks(self, app, client, fake):
+        def rename(upstream, new_id):
+            upstream.activities[new_id]["name"] = "RidersDeal-Proposed"
+
+        fake.on_create = rename
+        fake.fail_delete = True
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "rollback_failed"
+        assert app.extensions["proposed_tags"].write_status()[1] == "operator_lock"
+
+
+class TestReviewRound3:
+    """Pre-production review: unknown entity types and unknown delete outcomes."""
+
+    @pytest.mark.parametrize("entity_type", ["Activity", "tag", None])
+    def test_unknown_entity_type_fails_closed(self, client, fake, entity_type):
+        original = fake.get_activities
+
+        def read(*args, **kwargs):
+            payload = original(*args, **kwargs)
+            entity = fake.entity(fake.user_tag)
+            if entity_type is None:
+                del entity["entityType"]
+            else:
+                entity["entityType"] = entity_type
+            payload["entities"] = [
+                e for e in payload["entities"] if e.get("entityId") != fake.user_tag
+            ] + [entity]
+            return payload
+
+        fake.get_activities = read
+        response = propose(client, start="2026-11-23T14:00:00+01:00")
+        assert response.status_code == 502
+        assert response.json["error"] == "upstream_error"
+        assert creates(fake) == []
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.ReadTimeout("slow"),
+            httpx.RemoteProtocolError("dropped"),
+            ManicTimeAPIError(500, "server error"),
+        ],
+    )
+    def test_unknown_delete_outcome_locks_writes(self, app, client, fake, error):
+        activity_id = propose(client).json["activityId"]
+        original = fake.delete_activity
+        pending = {}
+
+        def slow_delete(*args, **kwargs):
+            pending["call"] = (args, kwargs)
+            raise error
+
+        fake.delete_activity = slow_delete
+        response = client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert response.status_code == 502
+        assert response.json["error"] == "upstream_error"
+        assert "unknown outcome" in response.json["detail"]
+        service = app.extensions["proposed_tags"]
+        assert service.write_status()[1] == "operator_lock"
+        assert not service.audit.open_intents()
+
+        # The server commits late; no further write gets through.
+        fake.delete_activity = original
+        args, kwargs = pending["call"]
+        original(*args, **kwargs)
+        assert int(activity_id) not in fake.activities
+        retry = propose(client, key="k2", **LATER)
+        assert retry.status_code == 403
+        assert retry.json["error"] == "writes_disabled"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.ConnectError("refused"),
+            ManicTimeAPIError(409, "lastChangeId mismatch"),
+        ],
+    )
+    def test_definite_delete_rejection_keeps_writes_enabled(
+        self, app, client, fake, error
+    ):
+        activity_id = propose(client).json["activityId"]
+
+        def rejecting_delete(*_args, **_kwargs):
+            raise error
+
+        fake.delete_activity = rejecting_delete
+        response = client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert response.status_code == 502
+        assert response.json["detail"] == "ManicTime did not delete the proposal"
+        assert app.extensions["proposed_tags"].write_status()[0] is True
+        assert int(activity_id) in fake.activities
+
+
+class TestReviewRound4:
+    """Production-readiness review: findings 4-8 and the compose gap."""
+
+    @pytest.mark.parametrize(
+        ("end", "ok"),
+        [("2026-11-30T10:00:00+01:00", True), ("2026-11-30T10:01:00+01:00", False)],
+    )
+    def test_proposal_must_end_min_age_ago(self, client, fake, end, ok):
+        # NOW is 12:00; the default minimum age is 120 minutes.
+        response = propose(client, start="2026-11-30T09:50:00+01:00", end=end)
+        if ok:
+            assert response.status_code == 201, response.json
+        else:
+            assert response.status_code == 400
+            assert response.json["error"] == "invalid_range"
+            assert "120 minutes" in response.json["detail"]
+            assert creates(fake) == []
+
+    def test_min_age_is_configurable(self, env, fake, monkeypatch):
+        monkeypatch.setenv("PROPOSED_MIN_AGE_MINUTES", "0")
+        http = make_app(fake).test_client()
+        response = propose(
+            http, start="2026-11-30T11:50:00+01:00", end="2026-11-30T12:00:00+01:00"
+        )
+        assert response.status_code == 201, response.json
+
+    @pytest.mark.parametrize("value", ["-1", "1441"])
+    def test_min_age_out_of_range_disables_writes(self, env, fake, monkeypatch, value):
+        monkeypatch.setenv("PROPOSED_MIN_AGE_MINUTES", value)
+        http = make_app(fake).test_client()
+        assert propose(http).json["error"] == "writes_disabled"
+        health = http.get("/health?deep=true")
+        assert health.json["writes"]["reason"] == "misconfigured"
+
+    def test_accepted_delete_that_did_not_happen_locks(self, app, client, fake):
+        activity_id = propose(client).json["activityId"]
+
+        def ignored_delete(*_args, **_kwargs):
+            return {"entities": []}  # 2xx, but nothing was deleted (yet)
+
+        fake.delete_activity = ignored_delete
+        response = client.delete(f"/api/proposed-tags/{activity_id}", headers=PROPOSE)
+        assert response.status_code == 502
+        assert "accepted the delete" in response.json["detail"]
+        service = app.extensions["proposed_tags"]
+        assert service.write_status()[1] == "operator_lock"
+        assert "accepted" in json.loads(lock_flag(app).read_text())["reason"]
+
+    def test_far_change_is_audited(self, app, client, fake, caplog):
+        far = fake.add("Intern", "2026-11-23T20:00:00", "2026-11-23T21:00:00")
+
+        def sync(upstream, _new_id):
+            upstream.activities[far]["end"] = wall("2026-11-23T21:30")
+
+        fake.on_create = sync
+        assert propose(client).status_code == 201
+        conn = sqlite3.connect(app.extensions["proposed_tags"].settings.audit_db_path)
+        rows = conn.execute(
+            "SELECT key_role, request FROM audit WHERE action = 'far_change'"
+        ).fetchall()
+        conn.close()
+        assert len(rows) == 1
+        assert rows[0][0] == "system"
+        assert json.loads(rows[0][1])["changed"][0]["activityId"] == str(far)
+        assert any(
+            r.levelname == "WARNING" and "outside the integrity window" in r.message
+            for r in caplog.records
+        )
+
+    def test_health_reports_interrupted_write(self, app, client, fake):
+        from app.audit import ACTION_INTENT, NewEntry
+
+        service = app.extensions["proposed_tags"]
+        assert client.get("/health?deep=true").json["writes"]["enabled"] is True
+        service.audit.append(
+            NewEntry(
+                key_role="propose",
+                action=ACTION_INTENT,
+                request={"op": "create"},
+                result="pending",
+            )
+        )
+        health = client.get("/health?deep=true")
+        assert health.json["writes"] == {"enabled": False, "reason": "operator_lock"}
+        # Health only reports; the next write attempt persists the lock.
+        assert not lock_flag(app).exists()
+        assert propose(client).json["error"] == "writes_disabled"
+        assert "interrupted" in json.loads(lock_flag(app).read_text())["reason"]
+        assert creates(fake) == []
+
+    def test_open_intent_of_running_write_is_not_reported(self, app, fake):
+        from app.audit import ACTION_INTENT, NewEntry
+
+        service = app.extensions["proposed_tags"]
+        service.audit.append(
+            NewEntry(
+                key_role="propose",
+                action=ACTION_INTENT,
+                request={"op": "create"},
+                result="pending",
+            )
+        )
+        with app.app_context(), service._thread_lock:
+            # A write holds the lock: its intent is legitimately open.
+            assert service.write_status() == (True, None, None)
+
+    @pytest.mark.parametrize("headers", [{}, READ, {"X-API-Key": "wrong"}])
+    def test_rejected_keys_do_not_use_write_budget(self, client, fake, headers):
+        for _ in range(15):
+            assert propose(client, headers=headers).status_code in {401, 403}
+        assert propose(client).status_code == 201
+
+    def test_empty_flag_setting_uses_default(self, env, fake, monkeypatch, tmp_path):
+        monkeypatch.setenv("WRITES_DISABLED_FLAG", "")
+        application = make_app(fake)
+        assert lock_flag(application) == tmp_path / "writes-disabled.json"
+        assert propose(application.test_client()).status_code == 201

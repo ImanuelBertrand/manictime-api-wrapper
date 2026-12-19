@@ -28,14 +28,15 @@ RUN uv sync --frozen --no-dev
 FROM python:3.15-slim AS production
 
 LABEL org.opencontainers.image.title="Manictime API wrapper"
-LABEL org.opencontainers.image.description="Provides secure read-only access to a ManicTime server"
+LABEL org.opencontainers.image.description="Provides secure read access and guarded proposed-tag writes for a ManicTime server"
 LABEL org.opencontainers.image.authors="Imanuel Bertrand"
 LABEL org.opencontainers.image.url="https://github.com/ImanuelBertrand/manictime-api-wrapper"
 
 WORKDIR /app
 
 RUN groupadd -g 1001 appgroup && \
-    useradd -u 1000 -g 1001 -m appuser
+    useradd -u 1000 -g 1001 -m appuser && \
+    mkdir -p /data && chown appuser:appgroup /data
 
 COPY --from=builder /venv /venv
 COPY . .

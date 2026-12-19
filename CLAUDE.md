@@ -1,6 +1,8 @@
 # ManicTime API Wrapper
 
-A read-only Flask API wrapper around a [ManicTime Server](https://www.manictime.com/server) instance. Its sole purpose is to expose ManicTime timeline data to a downstream AI agent that analyses it and produces detailed timesheets — including tasks, which ManicTime itself does not track.
+A Flask API wrapper around a [ManicTime Server](https://www.manictime.com/server) instance. Its sole purpose is to expose ManicTime timeline data to a downstream AI agent that analyses it and produces detailed timesheets — including tasks, which ManicTime itself does not track.
+
+Apart from reads, it has exactly one guarded write capability: **proposed tags** (`<client>-proposed`) on the user's Tags timeline, so the agent can suggest tags for untagged gaps. The user promotes a proposal by retagging it in the ManicTime client; the wrapper never writes, changes or deletes user tags.
 
 ## Architecture
 
@@ -8,11 +10,13 @@ A read-only Flask API wrapper around a [ManicTime Server](https://www.manictime.
 Downstream AI agent → [API key auth] → This wrapper → [Squid] → ManicTime Server
 ```
 
-- **Stateless** — no database. All data comes from ManicTime; responses are cached in-memory.
-- **Read-only** — only GET operations against the ManicTime REST API are exposed.
+- **Almost stateless** — all timeline data comes from ManicTime; responses are cached in-memory. The only local state is the proposed-tags audit log (SQLite, `/data/audit.sqlite`) and the writes-disabled flag (`/data/writes-disabled.json`), both on the `mt_api_wrapper_data` volume.
+- **Read-only except proposed tags** — all other endpoints are GET-only. The proposed-tags write path (`app/proposed_tags.py`) enforces invariants I1–I9 server-side: writes only to `TAGS_TIMELINE_KEY`; tag name exactly `<allowlisted client><suffix>`; only owned proposals (audit log) can be deleted; no update operation; no overlap with any activity within a clearance band (`PROPOSED_CLEARANCE_MINUTES`, default 120); whole-minute times, duration/age limits (a proposal must have ended at least `PROPOSED_MIN_AGE_MINUTES`, default 120, ago, so it cannot meet activities the desktop client has not synced yet); a per-day quota; a required reason; and idempotency keys (a key whose proposal was deleted is consumed: 409 `idempotency_conflict`). Every write is serialised (thread lock plus file lock, with the write state re-checked inside the lock), sent with ManicTime's `expectedLastChangeId`, and read back. If an existing activity within ±60 min of the proposal changed, the write is rolled back (changes further away are logged as a warning and audited as `far_change`). Activities responses with an entity type other than `activity`, `group` or `groupList` are refused, so no activity is invisible to these checks. Any failure of the write call — including non-HTTP errors such as a non-JSON body — still goes through read-back and rollback. If the rollback or the read-back fails, writes are disabled until an operator removes the flag file.
+- **Fail closed** — writes are locked in memory first and then persisted to the flag file; if the file cannot be written, the lock stays in memory and the write's audit intent is left open so the first write after a restart locks again. Each upstream write is bracketed by an `intent` and an `intent_closed` audit row; an intent without a closing row (worker killed or aborted mid-write; `SystemExit` never closes an intent) is reported as `operator_lock` by `/health?deep=true` and locks writes at the next write attempt. A create or delete whose outcome is unknown (timeout, dropped connection, 5xx, unparseable body) also locks writes even if nothing has visibly changed yet, since ManicTime may commit it late; so does a delete ManicTime accepted while the proposal is still visible; so does a create ManicTime accepted whose activity the read-back cannot find and roll back (the returned activity id is rolled back whatever its name); only a 4xx answer or a connection that was never established counts as "nothing was changed". Writes are also disabled if the audit/flag directory is not writable or a numeric setting is invalid (the read API stays up).
+- **Single Gunicorn worker, 4 threads** — the cache, rate limits and write lock are per process (see `docker/entrypoint.sh`); the threads (gthread) keep reads and `/health` answering during a slow write. Each write request runs under an 80 s deadline: each upstream exchange is capped at min(10 s, time left), its response body is only read until the deadline (overrun: at most one 10 s read timeout), and a create/delete is only sent while 50 s remain for its verification. With gthread, `--timeout 120` is a heartbeat, not a per-request limit, so a slow request never gets the worker killed; `--graceful-timeout 120` and the compose `stop_grace_period: 130s` let an in-flight write finish on `docker stop` or a deploy.
 - **Network isolation** — a Squid forward proxy (internal Docker network) ensures outgoing traffic is restricted to the configured ManicTime server. The Flask container has no direct internet access.
 - **Two independent auth layers:**
-  - Clients authenticate to this wrapper via a static API key (`X-API-Key` header, validated with constant-time comparison).
+  - Clients authenticate to this wrapper via a static API key (`X-API-Key` header, validated with constant-time comparison). `API_KEY` has the read role; `PROPOSE_API_KEY` has read and propose roles.
   - This wrapper authenticates to ManicTime via HATEOAS-discovered token endpoint (`MT_USERNAME` / `MT_PASSWORD`), with automatic re-authentication on 401.
 
 ## Stack
@@ -41,17 +45,27 @@ The downstream agent is responsible for task analysis and timesheet generation. 
 | `GET /api/timelines/{key}/activities` | Yes | Yes | Activities in a date range (`fromTime`, `toTime` required, ISO 8601) |
 | `GET /api/tags` | Yes | Yes | Tag combinations; `?all=true` for all |
 | `GET /api/screenshots` | Yes | Yes | Screenshots |
+| `GET /api/proposed-tags` | Yes | No | Proposed tags in a range (`fromTime`, `toTime` with offset), owned or not, with audit entries |
+| `POST /api/proposed-tags` | Propose key | No | Create one proposal (`Idempotency-Key` header required; `?dryRun=true` validates only) |
+| `DELETE /api/proposed-tags/{activityId}` | Propose key | No | Delete one owned proposal |
+| `DELETE /api/proposed-tags` | Propose key | No | Delete all owned proposals in a range |
 
-Timeline keys are validated against `^[\w-]{1,128}$`. Date parameters are validated as ISO 8601. All authenticated endpoints require the `X-API-Key` header.
+Timeline keys are validated against `^[\w-]{1,128}$`. Date parameters are validated as ISO 8601. All authenticated endpoints require the `X-API-Key` header. The three write endpoints share one rate limit of 10/minute, applied after the role check so only propose-key requests count. Proposed-tag errors return `{"error": "<code>", "detail": "...", "conflicts": [...]}` (503 `audit_unavailable` if the audit log cannot be opened); `/health?deep=true` also reports `writes.enabled` and a reason code (`disabled`, `misconfigured`, `operator_lock`, `storage_unavailable`, `upstream_check_failed`; a failed upstream check is cached for 60 s). A dry run (`?dryRun=true`) is allowed while `WRITE_ENABLED=false`, but every other reason for `writes_disabled` blocks it too.
+
+**Time zones:** the Tags timeline stores local wall-clock time (`MT_TZ`) labelled `+00:00`. The proposed-tags code compares everything in that wall-clock domain, writes wall-clock time labelled `+00:00`, and returns correct offsets. Ranges whose clearance band touches a DST change are refused. Until the "time zone" prerequisite is verified on the real server, keep `PROPOSED_CLEARANCE_MINUTES` at its default (120): a write misplaced by one or two hours then cannot land on (and be trimmed into) a user tag, and the read-back rolls it back. Set it to `0` once verified.
 
 ## Project layout
 
 ```
 app/                        # Flask application package
   __init__.py               # App factory, cache/limiter init, error handlers, request logging
-  auth.py                   # @require_api_key decorator
-  mt_client.py              # ManicTimeClient (HATEOAS discovery, token auth, auto-retry)
-  routes.py                 # API endpoints (blueprint)
+  auth.py                   # @require_api_key / @require_role decorators
+  mt_client.py              # ManicTimeClient (HATEOAS discovery, token auth, auto-retry, create/delete activity)
+  routes.py                 # Read endpoints (blueprint)
+  proposed_routes.py        # Proposed-tags endpoints (blueprint)
+  proposed_tags.py          # Settings, invariants, locked write path with read-back/rollback
+  tags_timeline.py          # Tags activity parsing, wall-clock/DST helpers
+  audit.py                  # Append-only SQLite audit log (ownership source, write intents)
   openapi.yaml              # OpenAPI 3.1 spec
 docker/                     # Docker configuration
   Dockerfile                # Multi-stage: builder → production → development, plus squid
@@ -66,6 +80,7 @@ tests/                      # Pytest suite
   test_auth.py              # Auth decorator tests
   test_mt_client.py         # ManicTimeClient unit tests
   test_routes.py            # Endpoint tests (validation, error handling, caching)
+  test_proposed_tags.py     # Proposed tags: acceptance cases T1–T15 against a fake upstream
   test_rate_limit.py        # Rate limiting (429 after 60 req/min)
   test_smoke.py             # Smoke test
 wsgi.py                     # WSGI entry point (gunicorn wsgi:app)
@@ -86,6 +101,26 @@ docker-compose.override.yml # Dev overrides (volume mounts, dev squid config)
 | `MT_HOSTNAME` | ManicTime server hostname (used by Squid allowlist) |
 | `MT_PORT` | ManicTime server port (used by Squid allowlist, default: 80) |
 | `CACHE_DEFAULT_TIMEOUT` | Cache TTL in seconds (default: 300) |
+| `WRITE_ENABLED` | Kill switch for proposed-tag writes (default: `false`) |
+| `PROPOSE_API_KEY` | Key for the propose role; must differ from `API_KEY`; writes are disabled if unset |
+| `TAGS_TIMELINE_KEY` | The only writable timeline; must be a `ManicTime/Tags` timeline |
+| `PROPOSED_CLIENTS` | Allowlist of client tag names (comma-separated); each must exist in `/api/tags` |
+| `PROPOSED_SUFFIX` | Proposal marker (default: `-proposed`); changing it orphans existing proposals |
+| `PROPOSED_MAX_MINUTES` / `PROPOSED_MAX_AGE_DAYS` / `PROPOSED_DAY_QUOTA_MINUTES` | Limits (defaults: 120 / 14 / 60) |
+| `DAY_BOUNDARY_HOUR` | Start of the local day for the quota (default: 4) |
+| `PROPOSED_CLEARANCE_MINUTES` | Free band required around a proposal (default: 120, max 720); `0` once the time-zone prerequisite is verified |
+| `PROPOSED_MIN_AGE_MINUTES` | A proposal must have ended at least this long ago (default: 120, max 1440) |
+| `MT_TZ` | Zone of the Tags timeline wall-clock time (default: `Europe/Berlin`) |
+| `AUDIT_DB_PATH` | Audit log location (default: `/data/audit.sqlite`; the flag file sits next to it) |
+| `WRITES_DISABLED_FLAG` | Optional override for the flag file location (default, also when empty: `writes-disabled.json` next to the audit log); keep it on `/data` so the lock survives restarts |
+
+Invalid numeric values for the proposed-tags settings do not stop the app; they disable writes and are reported as `misconfigured`.
+
+Writes need a ManicTime account with the **Content editor** permission, which can change the tags of *all* users. That is why the timeline key is fixed in config and never taken from a request.
+
+**Re-enabling writes after a lock:** inspect `/data/writes-disabled.json` and the audit log, fix the Tags timeline in the ManicTime client, then delete the flag file (`docker compose exec web rm /data/writes-disabled.json`). If the lock was only held in memory (the flag file could not be written), fix the storage and restart the container; the open audit intent then re-creates the flag on the next write attempt, to be checked and removed the same way. The image has no `sqlite3`; read the audit log with Python, e.g. `docker compose exec web python -c "import sqlite3; [print(r) for r in sqlite3.connect('/data/audit.sqlite').execute('SELECT id, ts, action, result, activity_id, name, start_wall, end_wall FROM audit ORDER BY id DESC LIMIT 50')]"`.
+
+**The `mt_api_wrapper_data` volume is the only record of which proposals the wrapper owns.** `make reset` (`down -v`) deletes it: existing proposals can then no longer be deleted through the API, and open intents are lost. Back it up before resets and upgrades.
 
 ## Squid allowlist
 
@@ -100,7 +135,7 @@ The dev config (`docker/squid/squid-dev.conf.template`) works the same way as pr
 
 GitHub Actions (`.github/workflows/ci-cd.yml`):
 
-1. **code-quality** — ruff check, ruff format, pylint, ty type checker, pytest
+1. **code-quality** — compose file validation (`docker compose config`, plus a check that the web service has the Squid proxy variables and only the `/data` volume), ruff check, ruff format, pylint, ty type checker, pytest
 2. **docker-publish** (on main push / release) — builds and pushes app and squid images to `ghcr.io`
 
 ## Development
