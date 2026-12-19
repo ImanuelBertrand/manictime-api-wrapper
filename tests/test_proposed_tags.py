@@ -1021,6 +1021,60 @@ class TestNearWindow:
         assert propose(client, key="k2", **LATER).status_code == 201
 
 
+class TestAllowOverlap:
+    """PROPOSED_ALLOW_OVERLAP=true, with the default clearance band."""
+
+    INSIDE = {  # noqa: RUF012
+        "start": "2026-11-23T14:00:00+01:00",
+        "end": "2026-11-23T14:15:00+01:00",
+    }
+
+    @pytest.fixture
+    def overlapping(self, env, fake, monkeypatch):
+        monkeypatch.setenv("PROPOSED_ALLOW_OVERLAP", "true")
+        monkeypatch.delenv("PROPOSED_CLEARANCE_MINUTES")
+        return make_app(fake).test_client()
+
+    def test_overlap_with_user_tag_leaves_it_unchanged(self, overlapping, fake):
+        before = fake.snapshot()
+        created = propose(overlapping, **self.INSIDE)
+        assert created.status_code == 201, created.json
+        new_id = int(created.json["activityId"])
+        assert {k: v for k, v in fake.snapshot().items() if k != new_id} == before
+        deleted = overlapping.delete(f"/api/proposed-tags/{new_id}", headers=PROPOSE)
+        assert deleted.status_code == 200
+        assert fake.snapshot() == before
+
+    def test_clearance_band_does_not_apply(self, overlapping):
+        assert propose(overlapping).status_code == 201
+
+    def test_same_client_proposal_is_not_duplicated(self, overlapping, fake):
+        assert propose(overlapping, **self.INSIDE).status_code == 201
+        response = propose(
+            overlapping,
+            key="k2",
+            start="2026-11-23T14:10:00+01:00",
+            end="2026-11-23T14:20:00+01:00",
+        )
+        assert response.status_code == 409
+        assert response.json["error"] == "overlap"
+        assert [c["tag"] for c in response.json["conflicts"]] == ["RidersDeal-proposed"]
+        assert len(creates(fake)) == 1
+
+    def test_other_client_proposal_may_overlap(self, overlapping):
+        assert propose(overlapping, **self.INSIDE).status_code == 201
+        response = propose(overlapping, key="k2", client="Sarto", **self.INSIDE)
+        assert response.status_code == 201
+
+    def test_server_trimming_the_user_tag_locks_writes(self, overlapping, fake):
+        fake.trim_overlaps = True
+        response = propose(overlapping, **self.INSIDE)
+        assert response.status_code == 502
+        assert response.json["error"] == "rollback_failed"
+        health = overlapping.get("/health?deep=true").json
+        assert health["writes"] == {"enabled": False, "reason": "operator_lock"}
+
+
 class TestClearance:
     """Findings 5 and 12: the clearance band (default 120 min)."""
 

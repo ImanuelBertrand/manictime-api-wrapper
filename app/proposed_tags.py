@@ -7,6 +7,8 @@ I2  tag name is exactly <allowlisted client><suffix>
 I3  only proposals created by this wrapper (audit log) can be deleted; no update
 I4  no overlap with any existing activity (touching edges allowed)
 I4  ... plus a clearance band around the proposal (PROPOSED_CLEARANCE_MINUTES)
+I4  ... unless PROPOSED_ALLOW_OVERLAP is set: then only an overlapping proposal
+    with the same name is refused
 I5  read-back after every write; any change to an existing activity near the
     proposal (+-60 min) -> rollback; changes further away are only logged
 I6  duration, min-age (PROPOSED_MIN_AGE_MINUTES) and max-age limits; whole
@@ -182,6 +184,7 @@ class ProposalSettings:
     day_quota_minutes: int
     day_boundary_hour: int
     clearance_minutes: int
+    allow_overlap: bool
     min_age_minutes: int
     tz_name: str
     audit_db_path: Path
@@ -215,6 +218,7 @@ class ProposalSettings:
             clearance_minutes=_int_env(
                 env, "PROPOSED_CLEARANCE_MINUTES", 120, parse_problems
             ),
+            allow_overlap=_bool_env(env.get("PROPOSED_ALLOW_OVERLAP")),
             min_age_minutes=_int_env(
                 env, "PROPOSED_MIN_AGE_MINUTES", 120, parse_problems
             ),
@@ -1034,6 +1038,22 @@ class ProposedTagService:
     def _check_overlap(
         self, request: ProposalRequest, activities: list[TagActivity]
     ) -> None:
+        if self.settings.allow_overlap:
+            # Other tags may overlap, but the same time is not proposed twice.
+            duplicates = [
+                a
+                for a in activities
+                if a.name == request.name
+                and a.overlaps(request.start_wall, request.end_wall)
+            ]
+            if duplicates:
+                raise ProposalError(
+                    STATUS_CONFLICT,
+                    "overlap",
+                    "proposal overlaps an existing proposal for the same client",
+                    conflicts=self._json(duplicates),
+                )
+            return
         minutes = self.settings.clearance_minutes
         clearance = timedelta(minutes=minutes)
         lo, hi = request.start_wall - clearance, request.end_wall + clearance

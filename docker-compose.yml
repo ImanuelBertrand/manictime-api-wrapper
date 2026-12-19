@@ -45,6 +45,7 @@ services:
       - DAY_BOUNDARY_HOUR=${DAY_BOUNDARY_HOUR:-4}
       - MT_TZ=${MT_TZ:-Europe/Berlin}
       - PROPOSED_CLEARANCE_MINUTES=${PROPOSED_CLEARANCE_MINUTES:-120}
+      - PROPOSED_ALLOW_OVERLAP=${PROPOSED_ALLOW_OVERLAP:-false}
       - PROPOSED_MIN_AGE_MINUTES=${PROPOSED_MIN_AGE_MINUTES:-120}
       - AUDIT_DB_PATH=/data/audit.sqlite
       # Empty = writes-disabled.json next to the audit log. Keep it on /data.

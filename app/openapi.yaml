@@ -411,7 +411,9 @@ paths:
         Overlap: no existing tag activity may overlap
         [start - PROPOSED_CLEARANCE_MINUTES, end + PROPOSED_CLEARANCE_MINUTES]
         (default 120; touching the band edge is fine), otherwise 409 overlap
-        lists the conflicts.
+        lists the conflicts. With PROPOSED_ALLOW_OVERLAP=true, other tags may
+        overlap and the band is ignored; only an overlapping proposal with the
+        same name is refused.
 
 
         Integrity: only activities overlapping [start - 60 min, end + 60 min]
