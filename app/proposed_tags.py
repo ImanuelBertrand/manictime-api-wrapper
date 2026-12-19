@@ -73,7 +73,7 @@ from .tags_timeline import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Callable, Generator, Iterable, Mapping
 
 _logger = logging.getLogger(__name__)
 
@@ -95,6 +95,9 @@ CONTEXT_MARGIN = timedelta(minutes=30)
 # Integrity check: only changes to activities overlapping the proposal +- this
 # margin count as damage. The wider read window is still read (quota, overlap).
 NEAR_MARGIN = timedelta(minutes=60)
+# Allowlisted clients missing from ManicTime's tag combination list (which can
+# be empty) must have been used on the Tags timeline within this period.
+CLIENT_LOOKBACK = timedelta(days=90)
 # The clearance band must stay inside READ_MARGIN so the pre-read covers it.
 MAX_CLEARANCE_MINUTES = 720
 # A proposal must have ended this long ago, so it cannot meet activities the
@@ -328,6 +331,16 @@ def changed_activities(
     return close, far
 
 
+def _tag_names(combinations: Iterable[object]) -> set[str]:
+    """Single tag names from comma-separated tag combinations."""
+    return {
+        tag.strip()
+        for combination in combinations
+        if isinstance(combination, str)
+        for tag in combination.split(",")
+    }
+
+
 def parse_offset_datetime(value: object, name: str) -> datetime:
     if not isinstance(value, str):
         raise ProposalError(
@@ -506,7 +519,15 @@ class ProposedTagService:
         except Exception:
             _logger.exception("Proposed tags upstream check failed unexpectedly")
             return "configuration check failed unexpectedly"
-        problem = self._check_timeline(timelines) or self._check_clients(tags)
+        problem = self._check_timeline(timelines)
+        if not problem:
+            try:
+                problem = self._check_clients(tags)
+            except ProposalError as e:
+                problem = f"allowlist check failed: {e.detail}"
+            except Exception:
+                _logger.exception("Proposed tags allowlist check failed unexpectedly")
+                problem = "allowlist check failed unexpectedly"
         if problem:
             _logger.error("Proposed tags disabled: %s", problem)
         return problem
@@ -534,16 +555,24 @@ class ProposedTagService:
 
     def _check_clients(self, payload: object) -> str | None:
         combos = payload.get("tagCombinations") if isinstance(payload, dict) else None
-        known = {
-            tag.strip()
-            for combo in (combos if isinstance(combos, list) else [])
-            if isinstance(combo, str)
-            for tag in combo.split(",")
-        }
+        known = _tag_names(combos if isinstance(combos, list) else [])
         missing = [c for c in self.settings.clients if c not in known]
         if missing:
-            return f"allowlisted clients not found in tags: {', '.join(missing)}"
+            # The combination list can be empty although the tags are in use.
+            used = self._recently_used_tags()
+            missing = [c for c in missing if c not in used]
+        if missing:
+            return (
+                "allowlisted clients not found in tags or in the last "
+                f"{CLIENT_LOOKBACK.days} days of the Tags timeline: "
+                f"{', '.join(missing)}"
+            )
         return None
+
+    def _recently_used_tags(self) -> set[str]:
+        now = to_wall(self.now(), self.settings.tz)
+        activities = self._read((now - CLIENT_LOOKBACK, now))
+        return _tag_names(a.name for a in activities)
 
     def _disable_writes(self, reason: str, details: dict) -> bool:
         """Lock writes; True if the lock was persisted to the flag file.

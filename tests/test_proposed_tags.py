@@ -608,10 +608,58 @@ class TestAccess:
 
     def test_client_missing_from_tags_disables_writes(self, client, fake):
         fake.tags = ["Sarto"]
+        fake.activities.clear()
         response = propose(client)
         assert response.status_code == 403
         assert response.json["error"] == "writes_disabled"
         assert "RidersDeal" in response.json["detail"]
+        assert "Sarto" not in response.json["detail"]
+        assert creates(fake) == []
+
+    def test_empty_tag_list_falls_back_to_recent_activities(self, client, fake):
+        fake.tags = []
+        fake.add("Sarto, :billable", "2026-11-20T09:00:00", "2026-11-20T10:00:00")
+        assert propose(client).status_code == 201
+
+    @pytest.mark.parametrize(
+        ("name", "day"),
+        [
+            ("Sarto2, :billable", "2026-11-20"),
+            ("sarto", "2026-11-20"),
+            ("Sarto-proposed", "2026-11-20"),
+            ("Sarto, :billable", "2026-08-01"),  # older than CLIENT_LOOKBACK
+        ],
+    )
+    def test_fallback_needs_exact_recent_tag(self, client, fake, name, day):
+        fake.tags = []
+        fake.add(name, f"{day}T09:00:00", f"{day}T10:00:00")
+        response = propose(client)
+        assert response.status_code == 403
+        assert response.json["detail"].endswith(": Sarto")
+        assert creates(fake) == []
+
+    @pytest.mark.parametrize(
+        "error", [ManicTimeAPIError(500, "boom"), httpx.ReadTimeout("slow"), KeyError()]
+    )
+    def test_failed_fallback_read_disables_writes(self, client, fake, error):
+        def failing(*_args, **_kw):
+            raise error
+
+        fake.tags = []
+        fake.get_activities = failing
+        response = propose(client)
+        assert response.status_code == 403
+        assert "allowlist check failed" in response.json["detail"]
+        health = client.get("/health?deep=true").json
+        assert health["writes"]["reason"] == "upstream_check_failed"
+        assert creates(fake) == []
+
+    def test_complete_tag_list_needs_no_timeline_read(self, client, fake):
+        def unexpected(*_args, **_kw):
+            pytest.fail("timeline read although all clients are in the tag list")
+
+        fake.get_activities = unexpected
+        assert client.get("/health?deep=true").json["writes"]["enabled"] is True
 
     def test_non_tags_timeline_disables_writes(self, env, monkeypatch, fake):
         monkeypatch.setenv("TAGS_TIMELINE_KEY", "apps")
@@ -1040,6 +1088,7 @@ class TestFindings:
             monkeypatch.setenv("PROPOSED_CLIENTS", "")
         if variant == "upstream":
             fake.tags = ["Sarto"]
+            fake.activities.clear()
         if variant == "read_key":
             headers = READ
         application = make_app(fake)
@@ -1094,6 +1143,7 @@ class TestFindings:
 
         fake.get_timelines = counting
         fake.tags = ["Sarto"]
+        fake.activities.clear()
         for _ in range(3):
             client.get("/health?deep=true")
         assert len(calls) == 1
