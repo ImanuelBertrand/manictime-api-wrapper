@@ -174,6 +174,7 @@ def env(monkeypatch, tmp_path):
         "AUDIT_DB_PATH": str(tmp_path / "audit.sqlite"),
         # Most cases test exact edges; TestClearance covers the default band.
         "PROPOSED_CLEARANCE_MINUTES": "0",
+        "PROPOSED_WRITES_PER_MINUTE": "10",
     }
     for key, value in values.items():
         monkeypatch.setenv(key, value)
@@ -734,6 +735,28 @@ class TestAccess:
         statuses = [propose(client, key=None).status_code for _ in range(11)]
         assert statuses[:10] == [400] * 10
         assert statuses[10] == 429
+
+    @pytest.mark.parametrize(("setting", "allowed"), [(None, 60), ("70", 70)])
+    def test_write_rate_limit_setting(self, env, fake, monkeypatch, setting, allowed):
+        if setting is None:
+            monkeypatch.delenv("PROPOSED_WRITES_PER_MINUTE")
+        else:
+            monkeypatch.setenv("PROPOSED_WRITES_PER_MINUTE", setting)
+        http = make_app(fake).test_client()
+        # Reads do not use up the write budget.
+        for _ in range(5):
+            assert http.get("/api/timelines", headers=READ).status_code == 200
+        statuses = [propose(http, key=None).status_code for _ in range(allowed + 1)]
+        assert statuses == [400] * allowed + [429]
+
+    @pytest.mark.parametrize("setting", ["0", "-5"])
+    def test_write_rate_below_one_is_misconfigured(
+        self, env, fake, monkeypatch, setting
+    ):
+        monkeypatch.setenv("PROPOSED_WRITES_PER_MINUTE", setting)
+        response = propose(make_app(fake).test_client())
+        assert response.status_code == 403
+        assert "PROPOSED_WRITES_PER_MINUTE must be" in response.json["detail"]
 
 
 class TestList:

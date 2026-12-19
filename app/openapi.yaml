@@ -514,7 +514,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProposalError"
         "429":
-          description: Write rate limit exceeded (10/minute shared by POST and both DELETEs; only requests with the propose key count)
+          description: Write rate limit exceeded (PROPOSED_WRITES_PER_MINUTE, default 60, shared by POST and both DELETEs; only requests with the propose key count)
           content:
             application/json:
               schema:
@@ -601,7 +601,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProposalError"
         "429":
-          description: Write rate limit exceeded (10/minute shared by POST and both DELETEs; only requests with the propose key count)
+          description: Write rate limit exceeded (PROPOSED_WRITES_PER_MINUTE, default 60, shared by POST and both DELETEs; only requests with the propose key count)
           content:
             application/json:
               schema:
@@ -669,7 +669,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProposalError"
         "429":
-          description: Write rate limit exceeded (10/minute shared by POST and both DELETEs; only requests with the propose key count)
+          description: Write rate limit exceeded (PROPOSED_WRITES_PER_MINUTE, default 60, shared by POST and both DELETEs; only requests with the propose key count)
           content:
             application/json:
               schema:

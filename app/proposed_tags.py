@@ -186,6 +186,7 @@ class ProposalSettings:
     day_boundary_hour: int
     clearance_minutes: int
     allow_overlap: bool
+    writes_per_minute: int
     min_age_minutes: int
     tz_name: str
     audit_db_path: Path
@@ -220,6 +221,9 @@ class ProposalSettings:
                 env, "PROPOSED_CLEARANCE_MINUTES", 120, parse_problems
             ),
             allow_overlap=_bool_env(env.get("PROPOSED_ALLOW_OVERLAP")),
+            writes_per_minute=_int_env(
+                env, "PROPOSED_WRITES_PER_MINUTE", 60, parse_problems
+            ),
             min_age_minutes=_int_env(
                 env, "PROPOSED_MIN_AGE_MINUTES", 120, parse_problems
             ),
@@ -269,6 +273,8 @@ class ProposalSettings:
             problems.append("PROPOSED_MAX_AGE_DAYS must be at least 1")
         if self.day_quota_minutes < 1:
             problems.append("PROPOSED_DAY_QUOTA_MINUTES must be at least 1")
+        if self.writes_per_minute < 1:
+            problems.append("PROPOSED_WRITES_PER_MINUTE must be at least 1")
         if not 0 <= self.day_boundary_hour < HOURS_PER_DAY:
             problems.append("DAY_BOUNDARY_HOUR must be 0-23")
         if not 0 <= self.min_age_minutes <= MAX_MIN_AGE_MINUTES:

@@ -9,10 +9,16 @@ from .proposed_tags import ProposalError, ProposedTagService
 
 bp = Blueprint("proposed_tags", __name__)
 
-# One budget shared by POST and both DELETEs (not 10/min per route). Applied
+
+def _write_limit() -> str:
+    # At least 1: an invalid setting is reported as misconfigured, not a crash.
+    return f"{max(1, _service().settings.writes_per_minute)}/minute"
+
+
+# One budget shared by POST and both DELETEs (not one per route). Applied
 # inside the role check, so only requests with the propose key count: behind a
 # shared ingress every client has the same address.
-write_limit = limiter.shared_limit("10/minute", scope="proposed-writes")
+write_limit = limiter.shared_limit(_write_limit, scope="proposed-writes")
 
 
 def _service() -> ProposedTagService:
