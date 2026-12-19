@@ -3150,6 +3150,86 @@ class TestPromotedBeforeReadBack:
         assert app.extensions["proposed_tags"].write_status()[0] is True
 
 
+class TestUserEditsNearby:
+    """The user promotes a neighbour while ManicTime handles our write."""
+
+    @staticmethod
+    def promote_during(fake, method, neighbour, error=None, gone=None):
+        """Change the neighbour right before the next call of ``method``."""
+        original = getattr(fake, method)
+
+        def collides(*args, **kw):
+            setattr(fake, method, original)
+            fake.activities[neighbour]["name"] = "RidersDeal, :billable"
+            fake.change += 1
+            if error:
+                fake.activities.pop(gone, None)
+                raise error
+            return original(*args, **kw)
+
+        setattr(fake, method, collides)
+
+    @staticmethod
+    def neighbour(http):
+        return TestCleanup.add_proposal(http, "15:30:00", "15:40:00", key="n")
+
+    @staticmethod
+    def locked(http):
+        return http.application.extensions["proposed_tags"].write_status()[1] == (
+            "operator_lock"
+        )
+
+    def test_refused_create_does_not_lock(self, client, fake):
+        self.promote_during(fake, "create_activity", self.neighbour(client))
+        proposal = item("a", "15:00:00", "15:10:00")
+        response = send_batch(client, proposal)
+        assert response.json["error"] == "upstream_error"
+        assert not self.locked(client)
+        assert len(audit_rows(client, "foreign_change")) == 1
+        # The same request simply works the next time.
+        assert send_batch(client, proposal).status_code == 201
+
+    def test_refused_delete_does_not_lock(self, client, fake):
+        old = TestCleanup.add_proposal(client, "15:00:00", "15:10:00")
+        self.promote_during(fake, "delete_activity", self.neighbour(client))
+        url = f"/api/proposed-tags/{old}"
+        response = client.delete(url, headers=PROPOSE)
+        assert response.json["error"] == "upstream_error"
+        assert old in fake.activities
+        assert not self.locked(client)
+        assert client.delete(url, headers=PROPOSE).status_code == 200
+
+    @pytest.mark.parametrize("method", ["create_activity", "delete_activity"])
+    def test_cleanup_copes(self, client, fake, method):
+        TestCleanup.add_proposal(client, "15:00:00", "15:10:00")
+        fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:05:00")
+        self.promote_during(fake, method, self.neighbour(client))
+        first = client.post(TestCleanup.URL, headers=PROPOSE)
+        # A refused create is retried at once, a refused delete next time.
+        assert first.status_code == (200 if method == "create_activity" else 502)
+        assert not self.locked(client)
+        again = client.post(TestCleanup.URL, headers=PROPOSE)
+        assert again.json["complete"] is True
+        assert TestCleanup.proposals(fake) == [
+            ("RidersDeal-proposed", "15:05:00", "15:10:00")
+        ]
+
+    @pytest.mark.parametrize("method", ["create_activity", "delete_activity"])
+    def test_unknown_outcome_still_locks(self, client, fake, method):
+        old = TestCleanup.add_proposal(client, "15:00:00", "15:10:00")
+        neighbour = self.neighbour(client)
+        # The delete did go through, only its answer was lost.
+        gone = old if method == "delete_activity" else None
+        error = httpx.ReadTimeout("slow")
+        self.promote_during(fake, method, neighbour, error, gone)
+        if method == "create_activity":
+            response = send_batch(client, item("a", "15:10:00", "15:20:00"))
+        else:
+            response = client.delete(f"/api/proposed-tags/{old}", headers=PROPOSE)
+        assert response.status_code == 502
+        assert self.locked(client)
+
+
 def test_new_audit_log_survives_parallel_requests(tmp_path):
     for n in range(20):
         audit = AuditLog(tmp_path / f"{n}.sqlite")

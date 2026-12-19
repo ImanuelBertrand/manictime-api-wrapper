@@ -1573,6 +1573,20 @@ class ProposedTagService:
             if a.name == request.name or a.activity_id == created_id
         ]
         damage = self._damage(before, after, *_affected_range(request, ours))
+        if write_error and _definitely_not_applied(write_error) and not ours:
+            if damage:
+                # Not our doing: typically the user's edit that made ManicTime
+                # refuse the write. Nothing to undo, no reason to lock.
+                self._audit_change(
+                    "foreign_change", damage, request.start_wall, request.end_wall
+                )
+            raise ProposalError(
+                STATUS_BAD_GATEWAY,
+                "upstream_error",
+                "ManicTime rejected the write; nothing was changed",
+                upstream_status=getattr(write_error, "status_code", None),
+                outcome=NOT_APPLIED,
+            )
         matching = [
             a
             for a in ours
@@ -1627,28 +1641,20 @@ class ProposedTagService:
                 outcome=ACCEPTED,
             )
         if write_error is not None and not damage and not ours:
-            if not _definitely_not_applied(write_error):
-                # The request may have been sent and committed after our
-                # read-backs (timeout, dropped connection, 5xx). Nothing is
-                # visible yet, but a late commit would be unverified and
-                # unowned, so lock writes until an operator checks.
-                self._disable_writes(
-                    "create outcome unknown",
-                    {"tag": request.name, "error": repr(write_error)},
-                )
-                raise ProposalError(
-                    STATUS_BAD_GATEWAY,
-                    "upstream_error",
-                    "the create call failed with an unknown outcome; writes are "
-                    "disabled until an operator checks the Tags timeline",
-                    upstream_status=getattr(write_error, "status_code", None),
-                )
+            # The request may have been sent and committed after our read-backs
+            # (timeout, dropped connection, 5xx). Nothing is visible yet, but a
+            # late commit would be unverified and unowned, so lock writes until
+            # an operator checks.
+            self._disable_writes(
+                "create outcome unknown",
+                {"tag": request.name, "error": repr(write_error)},
+            )
             raise ProposalError(
                 STATUS_BAD_GATEWAY,
                 "upstream_error",
-                "ManicTime rejected the write; nothing was changed",
+                "the create call failed with an unknown outcome; writes are "
+                "disabled until an operator checks the Tags timeline",
                 upstream_status=getattr(write_error, "status_code", None),
-                outcome=NOT_APPLIED,
             )
         raise ProposalError(
             STATUS_BAD_GATEWAY,
@@ -1688,17 +1694,23 @@ class ProposedTagService:
                 "Tags timeline changed outside the integrity window during a write: %s",
                 [(a.activity_id, a.name) for a in far],
             )
-            self.audit.append(
-                NewEntry(
-                    key_role="system",
-                    action="far_change",
-                    request={"changed": self._json(far)},
-                    result="logged",
-                    start_wall=start,
-                    end_wall=end,
-                )
-            )
+            self._audit_change("far_change", far, start, end)
         return [a for a in near if a.activity_id != ignore_id]
+
+    def _audit_change(
+        self, action: str, changed: list[TagActivity], start: datetime, end: datetime
+    ) -> None:
+        """Record changes that were not caused by our write."""
+        self.audit.append(
+            NewEntry(
+                key_role="system",
+                action=action,
+                request={"changed": self._json(changed)},
+                result="logged",
+                start_wall=start,
+                end_wall=end,
+            )
+        )
 
     def _read_back_or_lock(
         self, request: ProposalRequest, reason: str
@@ -1990,6 +2002,10 @@ class ProposedTagService:
         others = self._damage(
             before, after, target.start, target.end, ignore_id=target.activity_id
         )
+        if others and write_error and _definitely_not_applied(write_error):
+            # Not our doing, see _write_and_verify.
+            self._audit_change("foreign_change", others, target.start, target.end)
+            others = []
         if others:
             self._disable_writes(
                 "delete changed other activities", {"conflicts": self._json(others)}
