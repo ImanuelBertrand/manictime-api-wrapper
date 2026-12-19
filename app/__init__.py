@@ -3,7 +3,7 @@ import os
 import time
 
 import httpx
-from flask import Flask, g, jsonify, request
+from flask import Flask, current_app, g, jsonify, request
 from flask_caching import Cache
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -12,7 +12,13 @@ from .mt_client import ManicTimeAPIError, ManicTimeClient
 from .proposed_tags import build_service
 
 cache = Cache()
-limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
+
+
+def _default_limit() -> str:
+    return f"{current_app.config['REQUESTS_PER_MINUTE']}/minute"
+
+
+limiter = Limiter(key_func=get_remote_address, default_limits=[_default_limit])
 
 
 def create_app():
@@ -40,6 +46,12 @@ def create_app():
     app.config["CACHE_DEFAULT_TIMEOUT"] = int(
         os.environ.get("CACHE_DEFAULT_TIMEOUT", 300)
     )
+
+    # Per endpoint and client address; proposed-tag writes have their own limit.
+    app.config["REQUESTS_PER_MINUTE"] = int(os.environ.get("REQUESTS_PER_MINUTE", 60))
+    if app.config["REQUESTS_PER_MINUTE"] < 1:
+        msg = "REQUESTS_PER_MINUTE must be at least 1"
+        raise ValueError(msg)
 
     app.config["RATELIMIT_STORAGE_URI"] = os.environ.get(
         "RATELIMIT_STORAGE_URI", "memory://"

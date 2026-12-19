@@ -25,7 +25,7 @@ Downstream AI agent → [API key auth] → This wrapper → [Squid] → ManicTim
 - **Flask 3** — web framework
 - **httpx** — HTTP client for ManicTime API calls (routed through Squid)
 - **Flask-Caching** (`SimpleCache`) — in-memory cache for MT responses
-- **Flask-Limiter** — rate limiting (60 requests/minute default)
+- **Flask-Limiter** — rate limiting (`REQUESTS_PER_MINUTE`, default 60)
 - **Gunicorn** — WSGI server
 - **Squid** — forward proxy / egress firewall
 
@@ -101,6 +101,7 @@ docker-compose.override.yml # Dev overrides (volume mounts, dev squid config)
 | `MT_HOSTNAME` | ManicTime server hostname (used by Squid allowlist) |
 | `MT_PORT` | ManicTime server port (used by Squid allowlist, default: 80) |
 | `CACHE_DEFAULT_TIMEOUT` | Cache TTL in seconds (default: 300) |
+| `REQUESTS_PER_MINUTE` | General rate limit per endpoint and client address (default: 60). Behind the `ingress` container all clients share one address. Must be a whole number of at least 1, or the app does not start; keep it above 6, since the container health check calls `/health` every 10 s |
 | `WRITE_ENABLED` | Kill switch for proposed-tag writes (default: `false`) |
 | `PROPOSE_API_KEY` | Key for the propose role; must differ from `API_KEY`; writes are disabled if unset |
 | `TAGS_TIMELINE_KEY` | The only writable timeline; must be a `ManicTime/Tags` timeline |

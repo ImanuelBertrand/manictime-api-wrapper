@@ -33,6 +33,7 @@ services:
       - MT_PASSWORD=${MT_PASSWORD}
       - API_KEY=${API_KEY}
       - CACHE_DEFAULT_TIMEOUT=${CACHE_DEFAULT_TIMEOUT:-300}
+      - REQUESTS_PER_MINUTE=${REQUESTS_PER_MINUTE:-60}
       # Proposed tags (write path) — disabled unless explicitly enabled
       - WRITE_ENABLED=${WRITE_ENABLED:-false}
       - PROPOSE_API_KEY=${PROPOSE_API_KEY:-}
