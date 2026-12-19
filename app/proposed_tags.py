@@ -815,7 +815,10 @@ class ProposedTagService:
         max_duration = timedelta(minutes=self.settings.max_minutes)
         clearance = timedelta(minutes=self.settings.clearance_minutes)
         problem = None
-        if start.microsecond or end.microsecond:
+        # The UTC offset may have fractions too, so check the local times as well.
+        if any(
+            v.microsecond for v in (start, end, to_wall(start, tz), to_wall(end, tz))
+        ):
             problem = "times must be whole seconds"
         elif not start < end:
             problem = "start must be before end"

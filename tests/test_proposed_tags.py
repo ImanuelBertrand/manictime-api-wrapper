@@ -17,6 +17,7 @@ import pytest
 
 from app import create_app, proposed_tags
 from app.mt_client import ManicTimeAPIError, ManicTimeClient
+from app.tags_timeline import TagActivity
 
 TZ = ZoneInfo("Europe/Berlin")
 TAGS_KEY = "tags-key"
@@ -1021,6 +1022,47 @@ class TestNearWindow:
         assert propose(client, key="k2", **LATER).status_code == 201
 
 
+class TestFreeRanges:
+    @pytest.mark.parametrize(
+        ("taken", "expected"),
+        [
+            ([], [("14:00:00", "15:00:00")]),
+            # unsorted
+            (
+                [("14:40:00", "14:50:00"), ("14:10:00", "14:20:00")],
+                [
+                    ("14:00:00", "14:10:00"),
+                    ("14:20:00", "14:40:00"),
+                    ("14:50:00", "15:00:00"),
+                ],
+            ),
+            # nested: the inner tag ends first
+            (
+                [("13:50:00", "14:40:00"), ("14:10:00", "14:20:00")],
+                [("14:40:00", "15:00:00")],
+            ),
+            # fractions are rounded away from the tag
+            (
+                [("14:10:10.500", "14:20:20.500")],
+                [("14:00:00", "14:10:10"), ("14:20:21", "15:00:00")],
+            ),
+            # 59 s is dropped, 60 s is kept
+            ([("14:00:59", "14:59:00")], [("14:59:00", "15:00:00")]),
+            ([("14:00:00", "15:00:00")], []),
+        ],
+    )
+    def test_free_ranges(self, taken, expected):
+        def at(text):
+            return wall(f"2026-11-23T{text}")
+
+        tags = [
+            TagActivity(str(i), "RidersDeal", at(lo), at(hi))
+            for i, (lo, hi) in enumerate(taken)
+        ]
+        free = proposed_tags.free_ranges(at("14:00:00"), at("15:00:00"), tags)
+        assert free == [(at(lo), at(hi)) for lo, hi in expected]
+
+
 class TestAllowOverlap:
     """PROPOSED_ALLOW_OVERLAP=true, with the default clearance band."""
 
@@ -1107,6 +1149,16 @@ class TestAllowOverlap:
         assert response.json["free"] == []
         assert response.json["conflicts"][0]["tag"] == "RidersDeal, :billable"
         assert creates(fake) == []
+
+    def test_quota_counts_only_the_cut_range(self, overlapping):
+        # 110 minutes requested, 32 left after the user tag; the quota is 60.
+        response = propose(
+            overlapping,
+            start="2026-11-23T13:30:00+01:00",
+            end="2026-11-23T15:20:00+01:00",
+        )
+        assert response.status_code == 201, response.json
+        assert response.json["start"] == "2026-11-23T14:48:00+01:00"
 
     def test_split_range_lists_free_parts(self, overlapping, fake):
         fake.add("RidersDeal", "2026-11-23T15:05:10", "2026-11-23T15:05:20")
@@ -1339,6 +1391,7 @@ class TestFindings:
         ("start", "end"),
         [
             ("2026-11-23T14:48:00.500+01:00", "2026-11-23T15:03:00+01:00"),
+            ("2026-11-23T14:48:00+01:00:00.500000", "2026-11-23T15:03:00+01:00"),
             ("2026-11-23T14:48:00+01:00", "2026-11-23T15:03:00.000001+01:00"),
         ],
     )
