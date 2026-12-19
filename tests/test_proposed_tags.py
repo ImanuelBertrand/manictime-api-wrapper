@@ -9,6 +9,7 @@ reads +00:00 as UTC and returns real offsets (the unverified prerequisite).
 import fcntl
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ import httpx
 import pytest
 
 from app import create_app, proposed_tags
+from app.audit import AuditLog
 from app.mt_client import ManicTimeAPIError, ManicTimeClient
 from app.tags_timeline import TagActivity
 
@@ -1472,6 +1474,7 @@ class TestCleanup:
             "start": "2026-11-23T15:05:00+01:00",
             "end": "2026-11-23T15:10:00+01:00",
             "activityId": None,
+            "error": "upstream_error",
         }
         assert len(self.proposals(fake)) == 1
         # The refusals are on record, and the next cleanup finishes the trim.
@@ -1640,7 +1643,6 @@ class TestCleanup:
         fake.delete_activity = original
         again = self.clean(client)
         assert [(r["action"], r["status"]) for r in again.json["results"]] == [
-            ("resume", "skipped"),
             ("trim", "done"),
         ]
         self.finish(client, fake, 15)
@@ -1788,6 +1790,349 @@ class TestCleanup:
     def test_cleanup_counts_as_one_write(self, client):
         codes = [self.clean(client, dry_run=True).status_code for _ in range(11)]
         assert codes == [200] * 10 + [429]
+
+    def interrupted(self, http, fake, *hours):
+        """Trims whose proposal is deleted, but whose free part is missing."""
+        self.covered(http, fake, *hours)
+        fake.reject_create = True
+        for _ in hours:
+            assert self.clean(http).status_code == 502
+        fake.reject_create = False
+        assert self.proposals(fake) == []
+
+    @staticmethod
+    def edit(fake, activity_id, change):
+        if change == "move":
+            fake.activities[activity_id] |= {
+                "start": wall("2026-11-25T15:00:00"),
+                "end": wall("2026-11-25T15:10:00"),
+            }
+        elif change == "retag":
+            fake.activities[activity_id]["name"] = "Sarto, :billable"
+        else:
+            del fake.activities[activity_id]
+        fake.change += 1
+
+    @pytest.mark.parametrize("change", ["move", "retag", "delete", "api"])
+    def test_refused_delete_brings_nothing_back(self, client, fake, change):
+        old = self.add_proposal(client, "15:00:00", "15:10:00")
+        fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:05:00")
+        original = fake.delete_activity
+
+        def rejected(*_args, **_kw):
+            raise ManicTimeAPIError(409, "conflict")
+
+        fake.delete_activity = rejected
+        assert statuses(self.clean(client)) == ["failed"]
+        fake.delete_activity = original
+        if change == "api":
+            response = client.delete(f"/api/proposed-tags/{old}", headers=PROPOSE)
+            assert response.status_code == 200
+        else:
+            self.edit(fake, old, change)
+        expected = fake.snapshot()
+        assert self.clean(client).status_code == 200
+        assert fake.snapshot() == expected
+
+    @pytest.mark.parametrize("change", ["move", "retag", "delete"])
+    def test_proposal_changed_during_the_delete(self, client, fake, change):
+        old = self.add_proposal(client, "15:00:00", "15:10:00")
+        fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:05:00")
+        original, expected = fake.delete_activity, {}
+
+        def collides(*args, **kw):
+            self.edit(fake, old, change)
+            expected.update(fake.snapshot())
+            fake.delete_activity = original
+            return original(*args, **kw)
+
+        fake.delete_activity = collides
+        self.clean(client)
+        lock_flag(client.application).unlink(missing_ok=True)
+        assert self.clean(client).json["complete"] is True
+        assert fake.snapshot() == expected
+
+    def test_killed_before_the_delete_was_sent(self, client, fake):
+        old = self.add_proposal(client, "15:00:00", "15:10:00")
+        fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:05:00")
+        service = client.application.extensions["proposed_tags"]
+        original = service._delete_owned
+
+        def killed(*_args, **_kw):
+            raise SystemExit(1)
+
+        service._delete_owned = killed
+        with pytest.raises(SystemExit):
+            self.clean(client)
+        service._delete_owned = original
+        # The agent deletes it: that is not the trim's own delete.
+        url = f"/api/proposed-tags/{old}"
+        assert client.delete(url, headers=PROPOSE).status_code == 200
+        assert statuses(self.clean(client)) == ["skipped"]
+        assert self.proposals(fake) == []
+
+    @pytest.mark.parametrize("gone", [True, False])
+    def test_killed_during_the_delete(self, app, client, fake, gone):
+        self.covered(client, fake, 15)
+        original = fake.delete_activity
+
+        def killed(*args, **kw):
+            if gone:
+                original(*args, **kw)
+            raise SystemExit(1)
+
+        fake.delete_activity = killed
+        with pytest.raises(SystemExit):
+            self.clean(client)
+        fake.delete_activity = original
+        assert self.clean(client).status_code == 403
+        lock_flag(app).unlink()
+        self.finish(client, fake, 15)
+
+    @pytest.mark.parametrize("change", ["move", "retag", "delete", "api"])
+    def test_created_part_does_not_come_back(self, client, fake, change):
+        self.covered(client, fake, 15)
+        audit = client.application.extensions["proposed_tags"].audit
+        original = audit.append
+
+        def killed(entry):
+            if entry.action == "trim_part":
+                raise SystemExit(1)
+            return original(entry)
+
+        audit.append = killed
+        with pytest.raises(SystemExit):
+            self.clean(client)
+        audit.append = original
+        new = max(fake.activities)
+        if change == "api":
+            url = f"/api/proposed-tags/{new}"
+            assert client.delete(url, headers=PROPOSE).status_code == 200
+        else:
+            self.edit(fake, new, change)
+        expected = fake.snapshot()
+        assert statuses(self.clean(client)) == ["done"]
+        assert fake.snapshot() == expected
+
+    def test_part_removed_before_its_read_back(self, app, client, fake):
+        self.covered(client, fake, 15)
+        original = fake.create_activity
+
+        def removed(*args, **kw):
+            created = original(*args, **kw)
+            self.edit(fake, max(fake.activities), "delete")
+            return created
+
+        fake.create_activity = removed
+        assert self.clean(client).json["error"] == "rollback_failed"
+        fake.create_activity = original
+        lock_flag(app).unlink()
+        assert statuses(self.clean(client)) == ["done"]
+        assert self.proposals(fake) == []
+
+    def test_part_promoted_before_its_read_back(self, client, fake):
+        self.covered(client, fake, 15)
+        fake.on_create = lambda _fake, new: self.edit(fake, new, "retag")
+        assert statuses(self.clean(client)) == ["done"]
+        assert self.proposals(fake) == []
+        assert "Sarto, :billable" in {a["name"] for a in fake.activities.values()}
+
+    def test_refused_part_does_not_block_the_rest(self, client, fake, monkeypatch):
+        monkeypatch.setattr(proposed_tags, "MAX_TRIM_RUNS", 3)
+        self.add_proposal(client, "15:00:00", "15:30:00")
+        fake.add("RidersDeal", "2026-11-23T15:10:00", "2026-11-23T15:20:00")
+        self.add_proposal(client, "16:00:00", "16:10:00", key="full")
+        fake.add("RidersDeal", "2026-11-23T16:00:00", "2026-11-23T16:10:00")
+        original = fake.create_activity
+
+        def picky(key, name, start, *args, **kw):
+            if "T15:00" in start:
+                raise ManicTimeAPIError(400, "never")
+            return original(key, name, start, *args, **kw)
+
+        fake.create_activity = picky
+        # The other part of the same proposal is created in the first run.
+        assert statuses(self.clean(client)) == ["failed", "not_attempted"]
+        left = [("RidersDeal-proposed", "15:20:00", "15:30:00")]
+        assert left[0] in self.proposals(fake)
+        second = self.clean(client)
+        assert second.status_code == 502
+        assert second.json["complete"] is False
+        assert statuses(second) == ["failed", "done"]
+        assert self.proposals(fake) == left
+        third = self.clean(client)
+        assert third.status_code == 200
+        assert statuses(third) == ["failed"]
+        (result,) = third.json["results"]
+        assert "given up after 3 cleanups" in result["detail"]
+        assert result["remaining"] == [
+            {
+                "start": "2026-11-23T15:00:00+01:00",
+                "end": "2026-11-23T15:10:00+01:00",
+                "activityId": None,
+                "error": "upstream_error",
+            }
+        ]
+        assert self.clean(client).json["results"] == []
+        assert self.proposals(fake) == left
+
+    def test_every_piece_is_reported(self, client, fake):
+        self.add_proposal(client, "15:00:00", "15:30:00")
+        fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:05:00")
+        fake.reject_create = True
+        self.clean(client)
+        fake.reject_create = False
+        # The free part is now in three pieces, the middle one is taken.
+        fake.add("RidersDeal", "2026-11-23T15:10:00", "2026-11-23T15:12:00")
+        fake.add("Sarto", "2026-11-23T15:15:00", "2026-11-23T15:16:00")
+        fake.add("RidersDeal", "2026-11-23T15:20:00", "2026-11-23T15:22:00")
+        response = self.clean(client)
+        assert response.status_code == 200
+        (result,) = response.json["results"]
+        assert (result["status"], result["error"]) == ("failed", "overlap")
+        pieces = [
+            (r["start"][11:16], r["end"][11:16], r["activityId"] is not None)
+            for r in result["remaining"]
+        ]
+        assert pieces == [
+            ("15:05", "15:10", True),
+            ("15:12", "15:20", False),
+            ("15:22", "15:30", True),
+        ]
+        # Refused by the rules: reported once, then dropped.
+        assert client.get(LIST_DAY, headers=READ).json["pendingTrims"] == 0
+        assert self.clean(client).json["results"] == []
+
+    def test_partial_resume_counts_as_progress(self, client, fake, monkeypatch):
+        self.add_proposal(client, "15:00:00", "15:30:00")
+        fake.add("RidersDeal", "2026-11-23T15:10:00", "2026-11-23T15:20:00")
+        fake.reject_create = True
+        self.clean(client)
+        fake.reject_create = False
+        slow_upstream(fake, monkeypatch, 6)
+        response = self.clean(client)
+        assert response.status_code == 207
+        assert "repeat the request" in response.json["detail"]
+        assert len(self.proposals(fake)) == 1
+
+    def test_failed_plan_read_is_not_blamed_on_a_finished_item(self, client, fake):
+        self.interrupted(client, fake, 15)
+        service = client.application.extensions["proposed_tags"]
+
+        def fails(*_args):
+            raise proposed_tags.ProposalError(502, "upstream_error", "read failed")
+
+        service._plan_cleanup = fails
+        response = self.clean(client)
+        assert response.status_code == 502
+        assert statuses(response) == ["done"]
+        assert "error" not in response.json["results"][0]
+
+    def test_resized_tag_gives_fresh_parts(self, client, fake):
+        self.add_proposal(client, "15:00:00", "15:10:00")
+        tag = fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:05:00")
+
+        def resize():
+            fake.activities[tag]["end"] = wall("2026-11-23T15:07:00")
+            fake.change += 1
+
+        self.edit_after_plan(client, resize)
+        assert statuses(self.clean(client)) == ["done"]
+        assert self.proposals(fake) == [("RidersDeal-proposed", "15:07:00", "15:10:00")]
+
+    def test_delete_uses_the_change_id_of_the_plan(self, client, fake):
+        self.add_proposal(client, "15:00:00", "15:10:00")
+        tag = fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:10:00")
+        service = client.application.extensions["proposed_tags"]
+        original, plans = service._plan_item, []
+
+        def plan(*args):
+            item = original(*args)
+            plans.append(item)
+            if len(plans) == 2:  # right before the delete
+                del fake.activities[tag]
+                fake.change += 1
+            return item
+
+        service._plan_item = plan
+        assert statuses(self.clean(client)) == ["failed"]
+        assert self.proposals(fake) == [("RidersDeal-proposed", "15:00:00", "15:10:00")]
+
+    def test_refused_by_the_rules_is_reported_only_once(self, client, fake):
+        self.add_proposal(client, "15:00:00", "15:30:00")
+        fake.add("RidersDeal", "2026-11-23T15:10:00", "2026-11-23T15:20:00")
+        fake.reject_create = True
+        assert self.clean(client).status_code == 502
+        sarto = fake.add("Sarto", "2026-11-23T15:02:00", "2026-11-23T15:04:00")
+        # The first part is refused by the rules, the second by ManicTime.
+        (result,) = self.clean(client).json["results"]
+        assert [r["error"] for r in result["remaining"]] == [
+            "overlap",
+            "upstream_error",
+        ]
+        fake.reject_create = False
+        del fake.activities[sarto]
+        assert statuses(self.clean(client)) == ["done"]
+        assert self.proposals(fake) == [("RidersDeal-proposed", "15:20:00", "15:30:00")]
+
+    def test_unknown_outcome_is_not_retried(self, client, fake):
+        # Two free parts: the second must not be tried either.
+        self.add_proposal(client, "15:00:00", "15:30:00")
+        fake.add("RidersDeal", "2026-11-23T15:10:00", "2026-11-23T15:20:00")
+        tries = []
+
+        def broken(*_args, **_kw):
+            tries.append(1)
+            raise ManicTimeAPIError(500, "boom")
+
+        fake.create_activity = broken
+        assert self.clean(client).status_code == 502
+        assert len(tries) == 1
+
+    def test_retry_respects_what_was_tagged(self, client, fake):
+        self.add_proposal(client, "15:00:00", "15:30:00")
+        fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:05:00")
+        original = fake.create_activity
+
+        def synced(*args, **kw):
+            fake.create_activity = original
+            fake.add("RidersDeal", "2026-11-23T15:10:00", "2026-11-23T15:20:00")
+            return original(*args, **kw)
+
+        fake.create_activity = synced
+        assert statuses(self.clean(client)) == ["done"]
+        assert self.proposals(fake) == [
+            ("RidersDeal-proposed", "15:05:00", "15:10:00"),
+            ("RidersDeal-proposed", "15:20:00", "15:30:00"),
+        ]
+
+    def test_resume_respects_the_allowlist(self, client, fake, monkeypatch):
+        self.interrupted(client, fake, 15)
+        monkeypatch.setenv("PROPOSED_CLIENTS", "Sarto")
+        response = self.clean(make_app(fake).test_client())
+        assert statuses(response) == ["failed"]
+        assert response.json["results"][0]["error"] == "tag_not_allowed"
+        assert self.proposals(fake) == []
+
+    def test_lock_set_during_a_resume_stops_it(self, app, client, fake):
+        self.interrupted(client, fake, 15, 16)
+        fake.on_create = lambda *_: lock_flag(app).write_text("{}")
+        response = self.clean(client)
+        assert response.status_code == 403
+        assert statuses(response) == ["done", "failed"]
+        assert len(self.proposals(fake)) == 1
+
+    def test_dry_run_plans_items_one_after_the_other(self, client, fake):
+        first = self.add_proposal(client, "15:00:00", "15:10:00", key="p1")
+        second = self.add_proposal(client, "17:00:00", "17:10:00", key="p2")
+        # The user made both longer: 50 + 30 min, of which 10 + 20 remain.
+        fake.activities[first]["end"] = wall("2026-11-23T15:50:00")
+        fake.activities[second]["end"] = wall("2026-11-23T17:30:00")
+        fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:40:00")
+        fake.add("RidersDeal", "2026-11-23T17:00:00", "2026-11-23T17:10:00")
+        # The first is only within the quota of 60 min without the second.
+        response = self.clean(client, dry_run=True)
+        assert statuses(response) == ["planned", "planned"]
 
     def test_roles_range_and_kill_switch(self, env, fake, monkeypatch):
         monkeypatch.setenv("WRITE_ENABLED", "false")
@@ -2741,6 +3086,77 @@ class TestUnverifiedCreate:
         assert response.status_code == 502
         assert response.json["error"] == "rollback_failed"
         assert app.extensions["proposed_tags"].write_status()[1] == "operator_lock"
+
+
+class TestPromotedBeforeReadBack:
+    """The user turns a new proposal into a real tag before it is verified."""
+
+    @staticmethod
+    def promote(fake, new_id):
+        fake.activities[new_id]["name"] = "RidersDeal, :billable"
+        fake.change += 1
+
+    def test_counts_as_created(self, app, client, fake):
+        fake.on_create = self.promote
+        response = propose(client)
+        assert response.status_code == 201
+        tag = fake.activities[int(response.json["activityId"])]
+        assert tag["name"] == "RidersDeal, :billable"
+        assert app.extensions["proposed_tags"].write_status()[0] is True
+        # It is a user tag now.
+        url = f"/api/proposed-tags/{response.json['activityId']}"
+        assert client.delete(url, headers=PROPOSE).status_code == 409
+
+    def test_is_never_rolled_back(self, app, client, fake):
+        def promote_and_move(upstream, new_id):
+            self.promote(upstream, new_id)
+            upstream.activities[new_id]["end"] += timedelta(minutes=5)
+
+        fake.on_create = promote_and_move
+        response = propose(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "rollback_failed"
+        assert "RidersDeal, :billable" in {a["name"] for a in fake.activities.values()}
+        assert not [c for c in fake.calls if c[0] == "delete"]
+        assert app.extensions["proposed_tags"].write_status()[1] == "operator_lock"
+
+    def test_promoted_right_before_the_rollback_delete(self, client, fake):
+        fake.shift_create = timedelta(hours=1)  # misplaced, so it is rolled back
+        original = fake.delete_activity
+
+        def collides(key, activity_id, **kw):
+            fake.delete_activity = original
+            self.promote(fake, int(activity_id))
+            return original(key, activity_id, **kw)
+
+        fake.delete_activity = collides
+        assert propose(client).json["error"] == "rollback_failed"
+        assert "RidersDeal, :billable" in {a["name"] for a in fake.activities.values()}
+
+    def test_rollback_survives_a_sync(self, app, client, fake):
+        fake.shift_create = timedelta(hours=1)
+        original = fake.delete_activity
+
+        def synced(*args, **kw):
+            fake.delete_activity = original
+            fake.add("Intern", "2026-11-23T20:00:00", "2026-11-23T20:05:00")
+            return original(*args, **kw)
+
+        fake.delete_activity = synced
+        assert propose(client).json["error"] == "integrity_rollback"
+        assert "RidersDeal-proposed" not in {
+            a["name"] for a in fake.activities.values()
+        }
+        assert app.extensions["proposed_tags"].write_status()[0] is True
+
+
+def test_new_audit_log_survives_parallel_requests(tmp_path):
+    for n in range(20):
+        audit = AuditLog(tmp_path / f"{n}.sqlite")
+        with ThreadPoolExecutor(8) as pool:
+            assert (
+                list(pool.map(lambda _, a=audit: a.open_trims(), range(8))) == [[]] * 8
+            )
 
 
 class TestReviewRound3:

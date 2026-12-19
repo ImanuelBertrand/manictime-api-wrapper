@@ -58,7 +58,9 @@ from .audit import (
     ACTION_INTENT_CLOSED,
     ACTION_TRIM,
     ACTION_TRIM_CLOSED,
+    ACTION_TRIM_FAILED,
     ACTION_TRIM_PART,
+    ACTION_TRIM_PIECE,
     RESULT_SUCCESS,
     AuditEntry,
     AuditLog,
@@ -128,6 +130,9 @@ MAX_BATCH_GROUPS = 5
 TRIM_EXTRA_SECONDS = 15.0
 MAX_TRIM_EXTRA_SECONDS = 25.0
 TRIM_ATTEMPTS = 3
+# Cleanups that try to create a refused part before it is reported and dropped.
+MAX_TRIM_RUNS = 5
+ROLLBACK_RETRIES = 2
 # One write runs and at most one waits, so reads and /health keep their threads
 # (gunicorn has 4). Others are answered with 503 busy.
 WRITE_SLOTS = 2
@@ -144,6 +149,12 @@ STATUS_SERVICE_UNAVAILABLE = 503
 HTTP_SERVER_ERROR = 500
 
 
+# ProposalError.outcome: ManicTime refused the write or it was rolled back ...
+NOT_APPLIED = "not_applied"
+# ... or accepted it, but the read-back could not find it.
+ACCEPTED = "accepted"
+
+
 class ProposalError(Exception):
     def __init__(  # noqa: PLR0913
         self,
@@ -154,6 +165,7 @@ class ProposalError(Exception):
         conflicts: list[dict] | None = None,
         extra: dict | None = None,
         upstream_status: int | None = None,
+        outcome: str | None = None,
     ) -> None:
         super().__init__(f"{code}: {detail}")
         self.status = status
@@ -162,6 +174,8 @@ class ProposalError(Exception):
         self.conflicts = conflicts or []
         self.extra = extra or {}
         self.upstream_status = upstream_status
+        # What became of the upstream write, if that is certain.
+        self.outcome = outcome
 
     def to_json(self) -> dict:
         return {
@@ -368,28 +382,39 @@ class BatchItem:
         }
 
 
+@dataclass(eq=False)
+class TrimPiece:
+    """One proposal to create for a free part."""
+
+    request: ProposalRequest
+    body: dict | None = None
+    error: ProposalError | None = None
+
+    def to_json(self, tz: ZoneInfo) -> dict:
+        if self.body:
+            return {k: self.body[k] for k in ("start", "end", "activityId")}
+        return {
+            "start": from_wall(self.request.start_wall, tz).isoformat(),
+            "end": from_wall(self.request.end_wall, tz).isoformat(),
+            "activityId": None,
+            **({"error": self.error.code} if self.error else {}),
+        }
+
+
 @dataclass
 class TrimPart:
-    """A free part of a trimmed proposal that is created again."""
+    """A free part of a trimmed proposal that is created again.
+
+    Usually one piece; more if something was tagged inside it meanwhile.
+    """
 
     number: int
-    request: ProposalRequest
+    pieces: list[TrimPiece]
     settled: bool = False
-    error: ProposalError | None = None
-    created: list[dict] = field(default_factory=list)
 
-    def to_json(self, tz: ZoneInfo) -> list[dict]:
-        if self.created:
-            return [
-                {k: c[k] for k in ("start", "end", "activityId")} for c in self.created
-            ]
-        return [
-            {
-                "start": from_wall(self.request.start_wall, tz).isoformat(),
-                "end": from_wall(self.request.end_wall, tz).isoformat(),
-                "activityId": None,
-            }
-        ]
+    @property
+    def error(self) -> ProposalError | None:
+        return next((p.error for p in self.pieces if p.error), None)
 
 
 @dataclass
@@ -402,6 +427,8 @@ class CleanupItem:
     covered_by: list[TagActivity] = field(default_factory=list)
     trim_id: int | None = None
     resumed: bool = False
+    # Failed, but worth another cleanup request.
+    unfinished: bool = False
     status: str = "not_attempted"
     error: ProposalError | None = None
 
@@ -418,10 +445,7 @@ class CleanupItem:
             "status": self.status,
             "coveredBy": [a.to_json(tz) for a in self.covered_by],
             "remaining": [
-                piece
-                for part in self.parts
-                if part.created or part.error or not part.settled
-                for piece in part.to_json(tz)
+                piece.to_json(tz) for part in self.parts for piece in part.pieces
             ],
             **(self.error.to_json() if self.error else {}),
         }
@@ -757,13 +781,14 @@ class ProposedTagService:
     def _write_lock(self) -> Generator[None]:
         """Serialise writes; answer 503 busy instead of waiting for long.
 
-        The operation deadline starts again once the lock is held, so time
-        spent waiting does not count against the write.
+        The operation deadline is extended by the time spent waiting, so that
+        it does not count against the write.
         """
         lock_path = self.settings.audit_db_path.with_name(
             self.settings.audit_db_path.name + ".lock"
         )
-        give_up = monotonic_clock.monotonic() + LOCK_WAIT_SECONDS
+        waiting_since = monotonic_clock.monotonic()
+        give_up = waiting_since + LOCK_WAIT_SECONDS
         if not self._write_slots.acquire(blocking=False):
             raise _busy()
         try:
@@ -773,10 +798,10 @@ class ProposedTagService:
                 with lock_path.open("a") as handle:
                     self._lock_file(handle, give_up)
                     try:
-                        if _DEADLINE.get() is not None:
-                            _DEADLINE.set(
-                                monotonic_clock.monotonic() + OPERATION_BUDGET_SECONDS
-                            )
+                        deadline = _DEADLINE.get()
+                        if deadline is not None:
+                            waited = monotonic_clock.monotonic() - waiting_since
+                            _DEADLINE.set(deadline + waited)
                         yield
                     finally:
                         fcntl.flock(handle, fcntl.LOCK_UN)
@@ -1090,11 +1115,11 @@ class ProposedTagService:
             [a for a in activities if a.overlaps(frm, to)], snapshot.last_change_id
         )
 
-    def _read_back(self, window: tuple[datetime, datetime]) -> list[TagActivity]:
+    def _read_back(self, window: tuple[datetime, datetime]) -> TimelineSnapshot:
         last_error: Exception | None = None
         for _ in range(READ_BACK_ATTEMPTS):
             try:
-                return self._read(window)
+                return self._read_snapshot(window)
             except ProposalError as e:
                 last_error = e
             except Exception as e:
@@ -1538,7 +1563,8 @@ class ProposedTagService:
         finally:
             self._clear_cache()
 
-        after = self._read_back_or_lock(request, "create read-back failed")
+        snapshot = self._read_back_or_lock(request, "create read-back failed")
+        after = snapshot.activities
         # Ours: new activities with our exact name, plus whatever ManicTime said
         # it created, whatever it is called now (e.g. a normalised name).
         ours = [
@@ -1552,8 +1578,9 @@ class ProposedTagService:
             for a in ours
             if a.start == request.start_wall
             and a.end == request.end_wall
-            and a.name == request.name
             and created_id in {None, a.activity_id}
+            # The user may already have promoted it: that is a success, too.
+            and (a.name == request.name or not self._looks_proposed(a))
         ]
         if write_error is None and not damage and len(ours) == len(matching) == 1:
             new = matching[0]
@@ -1570,7 +1597,14 @@ class ProposedTagService:
             )
             return Result(201, {**body, "auditId": audit_id})
 
-        self._rollback(request, role=role, before=before, ours=ours, damage=damage)
+        self._rollback(
+            request,
+            role=role,
+            before=before,
+            ours=ours,
+            damage=damage,
+            snapshot=snapshot,
+        )
         ours_ids = {a.activity_id for a in ours}
         if write_error is None and (
             not ours or (created_id is not None and created_id not in ours_ids)
@@ -1590,6 +1624,7 @@ class ProposedTagService:
                 "found in the read-back; writes are disabled until an operator "
                 "checks the Tags timeline",
                 conflicts=self._json(damage + ours),
+                outcome=ACCEPTED,
             )
         if write_error is not None and not damage and not ours:
             if not _definitely_not_applied(write_error):
@@ -1613,12 +1648,24 @@ class ProposedTagService:
                 "upstream_error",
                 "ManicTime rejected the write; nothing was changed",
                 upstream_status=getattr(write_error, "status_code", None),
+                outcome=NOT_APPLIED,
             )
         raise ProposalError(
             STATUS_BAD_GATEWAY,
             "integrity_rollback",
             "read-back did not match the request; the write was rolled back",
             conflicts=self._json(damage + ours),
+            outcome=NOT_APPLIED,
+        )
+
+    def _looks_proposed(self, activity: TagActivity) -> bool:
+        """False once the user has replaced the proposed tag by a real one.
+
+        Generous about spelling, in case ManicTime normalises names.
+        """
+        suffix = self.settings.suffix.casefold()
+        return any(
+            name.casefold().endswith(suffix) for name in _tag_names([activity.name])
         )
 
     def _damage(
@@ -1655,7 +1702,7 @@ class ProposedTagService:
 
     def _read_back_or_lock(
         self, request: ProposalRequest, reason: str
-    ) -> list[TagActivity]:
+    ) -> TimelineSnapshot:
         window = self._window(request.start_wall, request.end_wall)
         try:
             return self._read_back(window)
@@ -1668,7 +1715,7 @@ class ProposedTagService:
                 "disabled until an operator re-enables them",
             ) from e
 
-    def _rollback(
+    def _rollback(  # noqa: PLR0913
         self,
         request: ProposalRequest,
         *,
@@ -1676,19 +1723,38 @@ class ProposedTagService:
         before: list[TagActivity],
         ours: list[TagActivity],
         damage: list[TagActivity],
+        snapshot: TimelineSnapshot,
     ) -> None:
-        """Delete only activities that appeared with our exact proposal name."""
-        for activity in ours:
+        """Delete what the create added, unless it is a user tag by now.
+
+        Each delete is based on a read that still shows the proposal, and sent
+        with that read's change id. Whatever is left over locks writes.
+        """
+        removed_ids = {a.activity_id for a in ours}
+        for _ in range(len(ours) + ROLLBACK_RETRIES):
+            target = next(
+                (
+                    a
+                    for a in snapshot.activities
+                    if a.activity_id in removed_ids and self._looks_proposed(a)
+                ),
+                None,
+            )
+            if target is None or snapshot.last_change_id is None:
+                break
             try:
                 self._client().delete_activity(
-                    self._timeline_key, activity.activity_id, **self._deadline_kwargs()
+                    self._timeline_key,
+                    target.activity_id,
+                    expected_last_change_id=snapshot.last_change_id,
+                    **self._deadline_kwargs(),
                 )
             except Exception:
                 _logger.warning("Rollback delete failed", exc_info=True)
-        self._clear_cache()
-        after = self._read_back_or_lock(request, "rollback read-back failed")
+            self._clear_cache()
+            snapshot = self._read_back_or_lock(request, "rollback read-back failed")
+        after = snapshot.activities
         remaining = self._damage(before, after, *_affected_range(request, ours))
-        removed_ids = {a.activity_id for a in ours}
         leftover = [
             a
             for a in added_activities(before, after)
@@ -1812,8 +1878,12 @@ class ProposedTagService:
         *,
         role: str,
         read: tuple[tuple[datetime, datetime], TimelineSnapshot] | None = None,
+        trim_id: int | None = None,
     ) -> dict:
-        """Delete an owned proposal, based on ``read`` (window, snapshot) if given."""
+        """Delete an owned proposal, based on ``read`` (window, snapshot) if given.
+
+        With ``trim_id``, it only counts if it was this call that deleted it.
+        """
         entry = self.audit.owned_create(activity_id)
         if entry is None or entry.start_wall is None or entry.end_wall is None:
             raise self._delete_error(
@@ -1854,7 +1924,7 @@ class ProposedTagService:
         intent = NewEntry(
             key_role=role,
             action=ACTION_INTENT,
-            request={"op": "delete"},
+            request={"op": "delete", "trim": trim_id},
             result="pending",
             activity_id=target.activity_id,
             name=target.name,
@@ -1869,6 +1939,7 @@ class ProposedTagService:
                 window=window,
                 before=before,
                 last_change_id=last_change_id,
+                trim=trim_id is not None,
             )
 
     def _delete_and_verify(  # noqa: PLR0913
@@ -1880,6 +1951,7 @@ class ProposedTagService:
         window: tuple[datetime, datetime],
         before: list[TagActivity],
         last_change_id: str,
+        trim: bool,
     ) -> dict:
         upstream_status = None
         write_error: Exception | None = None
@@ -1904,7 +1976,7 @@ class ProposedTagService:
         finally:
             self._clear_cache()
         try:
-            after = self._read_back(window)
+            after = self._read_back(window).activities
         except Exception as e:
             self._disable_writes(
                 "delete read-back failed", {"activityId": target.activity_id}
@@ -1970,6 +2042,18 @@ class ProposedTagService:
                 code="upstream_error",
                 detail="ManicTime did not delete the proposal",
                 upstream_status=upstream_status,
+                outcome=NOT_APPLIED,
+            )
+        if trim and write_error and _definitely_not_applied(write_error):
+            raise self._delete_error(
+                role=role,
+                activity_id=target.activity_id,
+                entry=entry,
+                status=STATUS_CONFLICT,
+                code="changed",
+                detail="the proposal was removed or moved during the cleanup",
+                upstream_status=upstream_status,
+                outcome=NOT_APPLIED,
             )
         audit_id = self.audit.append(
             NewEntry(
@@ -1997,6 +2081,7 @@ class ProposedTagService:
         detail: str,
         conflicts: list[dict] | None = None,
         upstream_status: int | None = None,
+        outcome: str | None = None,
     ) -> ProposalError:
         self.audit.append(
             NewEntry(
@@ -2012,7 +2097,12 @@ class ProposedTagService:
             )
         )
         return ProposalError(
-            status, code, detail, conflicts=conflicts, upstream_status=upstream_status
+            status,
+            code,
+            detail,
+            conflicts=conflicts,
+            upstream_status=upstream_status,
+            outcome=outcome,
         )
 
     # ----------------------------------------------------------------- cleanup
@@ -2100,13 +2190,14 @@ class ProposedTagService:
                 part_lo,
                 part_hi,
             )
-            item.parts.append(TrimPart(number, request))
+            item.parts.append(TrimPart(number, [TrimPiece(request)]))
         try:
             # Never delete what could not be created again.
             for part in item.parts:
-                self._check_part_allowed(part.request)
-                self._fit(part.request, others)
-                others.append(_planned_part(part))
+                for piece in part.pieces:
+                    self._check_part_allowed(piece.request)
+                    self._fit(piece.request, others)
+                    others.append(_planned_piece(piece))
         except ProposalError as e:
             item.status, item.error = "skipped", e
         return item
@@ -2144,69 +2235,89 @@ class ProposedTagService:
             )
 
     def _open_trim(self, row: AuditEntry) -> CleanupItem:
-        """An interrupted trim: the parts that are not settled yet."""
-        tz = self.settings.tz
-        settled = {
-            e.request.get("part")
-            for e in self.audit.rows_for_intent(row.audit_id)
-            if e.action == ACTION_TRIM_PART
-        }
-        parts = []
-        for number, raw in enumerate(row.request["parts"]):
-            if number not in settled:
-                lo = to_wall(parse_offset_datetime(raw["start"], "start"), tz)
-                hi = to_wall(parse_offset_datetime(raw["end"], "end"), tz)
-                request = self._part_request(raw, row.name or "", lo, hi)
-                parts.append(TrimPart(number, request))
+        """An interrupted trim: what has not been created yet.
+
+        Going by the audit log, not the timeline: the user may have removed or
+        moved a part since it was created.
+        """
         if row.start_wall is None or row.end_wall is None:  # pragma: no cover
             msg = "trim row without a range"
             raise RuntimeError(msg)
+        tz = self.settings.tz
+        rows = self.audit.rows_for_intent(row.audit_id)
+        settled = {e.request.get("part") for e in rows if e.action == ACTION_TRIM_PART}
+        created = [
+            TagActivity("", e.name or "", e.start_wall, e.end_wall)
+            for e in [
+                *self.audit.creates_with_key_prefix(f"cleanup/{row.audit_id}/"),
+                *(e for e in rows if e.action == ACTION_TRIM_PIECE),
+            ]
+            if e.start_wall and e.end_wall
+        ]
+        parts = []
+        for number, raw in enumerate(row.request["parts"]):
+            if number in settled:
+                continue
+            lo = to_wall(parse_offset_datetime(raw["start"], "start"), tz)
+            hi = to_wall(parse_offset_datetime(raw["end"], "end"), tz)
+            pieces = [
+                TrimPiece(self._part_request(raw, row.name or "", a, b))
+                for a, b in free_ranges(
+                    lo, hi, [c for c in created if c.overlaps(lo, hi)]
+                )
+            ]
+            parts.append(TrimPart(number, pieces))
         target = TagActivity(
             row.activity_id or "", row.name or "", row.start_wall, row.end_wall
         )
-        return CleanupItem(
-            target, None, parts, trim_id=row.audit_id, resumed=True, status="pending"
-        )
+        return CleanupItem(target, None, parts, trim_id=row.audit_id, resumed=True)
 
     def _run_cleanup(
         self, items: list[CleanupItem], start: datetime, end: datetime, *, role: str
     ) -> Result:
-        current: CleanupItem | None = None
+        index: int | None = None
         try:
-            for current in items:
+            for index in range(len(items)):
                 self._locked_preflight(dry_run=False)
-                self._resume_trim(current, role=role)
-            planned = self._plan_cleanup(start, end)
+                self._resume_trim(items[index], role=role)
+            index = None
             first = len(items)
-            items += planned
-            for i in range(first, len(items)):
-                current = items[i]
-                if current.error is None:
+            items += self._plan_cleanup(start, end)
+            for index in range(first, len(items)):
+                if items[index].error is None:
                     self._locked_preflight(dry_run=False)
-                    self._clean_item(items, i, role=role)
+                    self._clean_item(items, index, role=role)
         except WriteBudgetError as e:
             return _out_of_time(
                 self._cleanup_json(items, complete=False),
                 e,
                 progress=any(
-                    i.status == "done" or (i.status == "pending" and not i.resumed)
+                    i.status == "done"
+                    or (i.status == "pending" and not i.resumed)
+                    or any(p.settled or any(x.body for x in p.pieces) for p in i.parts)
                     for i in items
                 ),
             )
         except ProposalError as e:
-            # _clean_item may have replaced the item by its current state.
-            for item in items:
-                if current and item.target.activity_id == current.target.activity_id:
-                    item.status, item.error = "failed", e
-            raise ProposalError(
-                e.status,
-                e.code,
-                e.detail,
-                conflicts=e.conflicts,
-                extra=self._cleanup_json(items, complete=False),
-                upstream_status=e.upstream_status,
-            ) from e
+            if index is not None:
+                items[index].status, items[index].error = "failed", e
+            raise self._cleanup_error(e, items) from e
+        unfinished = next((i.error for i in items if i.unfinished and i.error), None)
+        if unfinished:
+            raise self._cleanup_error(unfinished, items)
         return Result(200, self._cleanup_json(items, complete=True))
+
+    def _cleanup_error(
+        self, error: ProposalError, items: list[CleanupItem]
+    ) -> ProposalError:
+        return ProposalError(
+            error.status,
+            error.code,
+            error.detail,
+            conflicts=error.conflicts,
+            extra=self._cleanup_json(items, complete=False),
+            upstream_status=error.upstream_status,
+        )
 
     def _clean_item(self, items: list[CleanupItem], index: int, *, role: str) -> None:
         """Plan again from the read whose change id goes with the delete.
@@ -2239,7 +2350,9 @@ class ProposedTagService:
                 NewEntry(
                     key_role=role,
                     action=ACTION_TRIM,
-                    request={"parts": [p.request.raw for p in item.parts]},
+                    request={
+                        "parts": [x.request.raw for p in item.parts for x in p.pieces]
+                    },
                     result="pending",
                     activity_id=target.activity_id,
                     name=target.name,
@@ -2247,96 +2360,171 @@ class ProposedTagService:
                     end_wall=target.end,
                 )
             )
-        # If this fails, the open trim is checked by the next cleanup.
-        self._delete_owned(target.activity_id, role=role, read=(window, snapshot))
+        try:
+            self._delete_owned(
+                target.activity_id,
+                role=role,
+                read=(window, snapshot),
+                trim_id=item.trim_id,
+            )
+        except ProposalError as e:
+            not_sent = isinstance(e, WriteBudgetError)
+            if not_sent or e.outcome == NOT_APPLIED:
+                if item.trim_id is not None:
+                    self._close_trim(item, role=role, result="not_deleted")
+                if not not_sent:
+                    # Nothing was changed, so the other proposals can go on.
+                    item.status, item.error = "failed", e
+                    if e.code == "changed":
+                        item.status = "skipped"
+                    item.unfinished = item.status == "failed"
+                    return
+            raise  # an open trim is checked by the next cleanup
         item.status = "pending"
-        self._create_parts(item, role=role)
+        if item.parts:
+            self._create_parts(item, role=role)
+        else:
+            item.status = "done"
 
     def _resume_trim(self, item: CleanupItem, *, role: str) -> None:
+        item.status = "pending"
+        try:
+            if self._trim_deleted(item):
+                self._create_parts(item, role=role)
+            else:
+                # Plan it again like any other proposal.
+                item.status, item.parts = "skipped", []
+                self._close_trim(item, role=role, result="not_deleted")
+        except WriteBudgetError:
+            raise
+        except ProposalError as e:
+            if self._lock_detail():
+                raise
+            # One trim that cannot be finished must not block everything else.
+            item.status, item.error, item.unfinished = "failed", e, True
+
+    def _trim_deleted(self, item: CleanupItem) -> bool:
+        """Whether it was the trim that deleted the proposal.
+
+        If the user or the agent removed it, its free parts must not come back.
+        """
         target = item.target
+        sent = False
+        for row in self.audit.entries_for([target.activity_id])[target.activity_id]:
+            if row.action == ACTION_INTENT:
+                if sent:
+                    break  # a later delete
+                sent = row.request.get("trim") == item.trim_id
+            elif sent and row.action == "delete":
+                if row.result == RESULT_SUCCESS:
+                    return True
+                status = row.upstream_status or 0
+                if STATUS_BAD_REQUEST <= status < HTTP_SERVER_ERROR:
+                    return False
+        if not sent:
+            return False
+        # Interrupted, or the outcome was unknown.
         activities = self._read(self._window(target.start, target.end))
-        if any(a.activity_id == target.activity_id for a in activities):
-            # The delete never happened: plan it again like any other proposal.
-            item.status = "skipped"
-            self._close_trim(item, role=role, result="not_deleted")
-            return
-        self._create_parts(item, role=role)
+        return all(a.activity_id != target.activity_id for a in activities)
 
     def _create_parts(self, item: CleanupItem, *, role: str) -> None:
+        """Create the free parts; raises if the trim has to stay open."""
+        failure: ProposalError | None = None
         for part in item.parts:
-            try:
-                self._create_part(item, part, role=role)
-            except WriteBudgetError:
-                raise
-            except ProposalError as e:
-                if e.status != STATUS_CONFLICT:
-                    raise  # the trim stays open
-                # Refused by the rules: trying again would not help. Report it,
-                # so that the caller can decide.
-                part.error = item.error = e
-            part.settled = True
-            self.audit.append(
-                NewEntry(
-                    key_role=role,
-                    action=ACTION_TRIM_PART,
+            if item.resumed:
+                part.pieces = [
+                    TrimPiece(request)
+                    for piece in part.pieces
+                    for request in self._still_free(piece.request)
+                ]
+            for piece in list(part.pieces):
+                self._create_piece(item, part, piece, role=role)
+            refused = [p.error for p in part.pieces if p.error]
+            # Refused by the rules: trying again would not help, so report it.
+            # Refused by ManicTime: the next cleanup tries again.
+            retry = next((e for e in refused if e.status != STATUS_CONFLICT), None)
+            failure = failure or retry
+            item.error = item.error or part.error
+            if retry is None:
+                part.settled = True
+                self._audit_trim(
+                    item,
+                    ACTION_TRIM_PART,
+                    part.error.code if part.error else RESULT_SUCCESS,
+                    role=role,
                     request={"part": part.number},
-                    result=part.error.code if part.error else RESULT_SUCCESS,
-                    intent_id=item.trim_id,
                 )
+        if failure:
+            self._audit_trim(item, ACTION_TRIM_FAILED, failure.code, role=role)
+            rows = self.audit.rows_for_intent(item.trim_id or 0)
+            runs = sum(row.action == ACTION_TRIM_FAILED for row in rows)
+            if runs < MAX_TRIM_RUNS:
+                raise failure
+            item.error = ProposalError(
+                failure.status,
+                failure.code,
+                f"{failure.detail}; given up after {runs} cleanups",
+                conflicts=failure.conflicts,
+                upstream_status=failure.upstream_status,
             )
-        if item.parts or item.resumed:
-            self._close_trim(item, role=role, result=RESULT_SUCCESS)
+        self._close_trim(
+            item, role=role, result="given_up" if failure else RESULT_SUCCESS
+        )
         item.status = "failed" if item.error else "done"
 
-    def _close_trim(self, item: CleanupItem, *, role: str, result: str) -> None:
-        self.audit.append(
-            NewEntry(
-                key_role=role,
-                action=ACTION_TRIM_CLOSED,
-                request={"activityId": item.target.activity_id},
-                result=result,
-                intent_id=item.trim_id,
-            )
-        )
+    def _create_piece(
+        self,
+        item: CleanupItem,
+        part: TrimPart,
+        piece: TrimPiece,
+        *,
+        role: str,
+        attempt: int = 1,
+    ) -> None:
+        """Create a piece, again if ManicTime refused it with a 4xx.
 
-    def _create_part(self, item: CleanupItem, part: TrimPart, *, role: str) -> None:
-        """Create a free part, again if ManicTime refused it unchanged.
-
-        ManicTime answers 4xx if the timeline changed since it was read, for
-        example because the desktop client synced.
+        That happens if the timeline changed since it was read, for example
+        because the desktop client synced. Other refusals are left in
+        ``piece.error``; anything uncertain is raised.
         """
-        self._check_part_allowed(part.request)
-        for attempt in range(1, TRIM_ATTEMPTS + 1):
-            requests = [part.request]
-            if item.resumed or attempt > 1:
-                requests = self._still_free(part.request)
-            try:
-                for request in requests:
-                    part.created.append(self._create_again(item, request, role=role))
-            except WriteBudgetError:
+        try:
+            self._check_part_allowed(piece.request)
+            piece.body = self._create_again(item, part, piece.request, role=role)
+        except WriteBudgetError:
+            raise
+        except ProposalError as e:
+            piece.error = e
+            if e.status != STATUS_CONFLICT and e.outcome != NOT_APPLIED:
                 raise
-            except ProposalError as e:
-                rejected = e.code == "upstream_error" and (
-                    STATUS_BAD_REQUEST <= (e.upstream_status or 0) < HTTP_SERVER_ERROR
-                )
-                if not rejected or attempt == TRIM_ATTEMPTS:
-                    raise
-            else:
+            status = e.upstream_status or 0
+            rejected = STATUS_BAD_REQUEST <= status < HTTP_SERVER_ERROR
+            if not rejected or attempt == TRIM_ATTEMPTS:
                 return
+            retries = [TrimPiece(r) for r in self._still_free(piece.request)]
+            at = part.pieces.index(piece)
+            part.pieces[at : at + 1] = retries
+            for retry in retries:
+                self._create_piece(item, part, retry, role=role, attempt=attempt + 1)
 
     def _create_again(
-        self, item: CleanupItem, request: ProposalRequest, *, role: str
+        self, item: CleanupItem, part: TrimPart, request: ProposalRequest, *, role: str
     ) -> dict:
         # "/" cannot occur in a client's Idempotency-Key.
-        key = f"cleanup/{item.trim_id}/{uuid.uuid4().hex}"
+        key = f"cleanup/{item.trim_id}/{part.number}/{uuid.uuid4().hex}"
         try:
             return self._create_locked(request, key, role=role, dry_run=False).body
         except ProposalError as e:
             self._audit_refusal(request.raw, key, e, role=role, action="create")
+            if e.outcome == ACCEPTED:
+                # It was created, so it must not be created again, even if the
+                # user has removed it. The operator checks the timeline.
+                self._audit_trim(
+                    item, ACTION_TRIM_PIECE, "unverified", role=role, piece=request
+                )
             raise
 
     def _still_free(self, request: ProposalRequest) -> list[ProposalRequest]:
-        """The part without what has been tagged or proposed in the meantime."""
+        """The piece without what has been tagged or proposed in the meantime."""
         start, end = request.start_wall, request.end_wall
         taken = [
             a
@@ -2349,6 +2537,31 @@ class ProposedTagService:
             self._part_request(request.raw, request.name, lo, hi)
             for lo, hi in free_ranges(start, end, taken)
         ]
+
+    def _close_trim(self, item: CleanupItem, *, role: str, result: str) -> None:
+        self._audit_trim(item, ACTION_TRIM_CLOSED, result, role=role)
+
+    def _audit_trim(  # noqa: PLR0913
+        self,
+        item: CleanupItem,
+        action: str,
+        result: str,
+        *,
+        role: str,
+        request: dict | None = None,
+        piece: ProposalRequest | None = None,
+    ) -> None:
+        self.audit.append(
+            NewEntry(
+                key_role=role,
+                action=action,
+                request=request or {"activityId": item.target.activity_id},
+                result=result,
+                start_wall=piece.start_wall if piece else None,
+                end_wall=piece.end_wall if piece else None,
+                intent_id=item.trim_id,
+            )
+        )
 
     # -------------------------------------------------------------------- list
 
@@ -2417,13 +2630,13 @@ def _whole_seconds_inside(start: datetime, end: datetime) -> tuple[datetime, dat
     return lo, end.replace(microsecond=0)
 
 
-def _planned_part(part: TrimPart) -> TagActivity:
-    request = part.request
+def _planned_piece(piece: TrimPiece) -> TagActivity:
+    request = piece.request
     return TagActivity("(planned)", request.name, request.start_wall, request.end_wall)
 
 
 def _planned_parts(item: CleanupItem) -> list[TagActivity]:
-    return [_planned_part(part) for part in item.parts]
+    return [_planned_piece(piece) for part in item.parts for piece in part.pieces]
 
 
 def _merge_windows(

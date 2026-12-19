@@ -9,6 +9,7 @@ is unknown, and the service locks writes until an operator has checked it.
 
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -54,6 +55,10 @@ ACTION_INTENT_CLOSED = "intent_closed"
 ACTION_TRIM = "trim"
 ACTION_TRIM_PART = "trim_part"
 ACTION_TRIM_CLOSED = "trim_closed"
+# A created piece that could not be verified, and a cleanup that could not
+# create every part.
+ACTION_TRIM_PIECE = "trim_piece"
+ACTION_TRIM_FAILED = "trim_failed"
 
 
 class AuditUnavailableError(Exception):
@@ -132,6 +137,7 @@ class AuditLog:
     def __init__(self, path: Path) -> None:
         self._path = path
         self._initialised = False
+        self._init_lock = threading.Lock()
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection]:
@@ -142,8 +148,9 @@ class AuditLog:
             raise AuditUnavailableError(msg) from e
         conn.row_factory = sqlite3.Row
         try:
-            if not self._initialised:
-                self._initialise(conn)
+            with self._init_lock:
+                if not self._initialised:
+                    self._initialise(conn)
             with conn:
                 yield conn
         except sqlite3.OperationalError as e:
@@ -214,6 +221,16 @@ class AuditLog:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM audit WHERE intent_id = ? ORDER BY id", (intent_id,)
+            ).fetchall()
+        return [_row_to_entry(row) for row in rows]
+
+    def creates_with_key_prefix(self, prefix: str) -> list[AuditEntry]:
+        """Successful creates whose idempotency key starts with ``prefix``."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit WHERE action = 'create' AND result = ?"
+                " AND substr(idempotency_key, 1, ?) = ? ORDER BY id",
+                (RESULT_SUCCESS, len(prefix), prefix),
             ).fetchall()
         return [_row_to_entry(row) for row in rows]
 

@@ -15,8 +15,9 @@ echo "Running in $CONFIG_MODE mode..."
 #
 # A worker must never be killed between a proposed-tag write and its
 # verification. Each write request waits at most 10 s for the write lock
-# (LOCK_WAIT_SECONDS) and then runs under an 80 s operation deadline
-# (OPERATION_BUDGET_SECONDS in app/proposed_tags.py): every upstream exchange
+# (LOCK_WAIT_SECONDS) and otherwise runs under an 80 s operation deadline, which
+# covers the checks before the lock, too (OPERATION_BUDGET_SECONDS in
+# app/proposed_tags.py; about 100 s in total): every upstream exchange
 # is capped at min(10 s, time left), its response body is read only until the
 # deadline (overrunning it by at most one 10 s read timeout), and a
 # create/delete is only sent while 50 s remain for its read-back and rollback.
