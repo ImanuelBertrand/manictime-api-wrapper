@@ -107,6 +107,19 @@ def create_proposed_tags_batch():
     return jsonify(result.body), result.status
 
 
+@bp.post("/api/proposed-tags/cleanup")
+@require_role(ROLE_PROPOSE)
+@write_limit
+def clean_up_proposed_tags():
+    result = _service().cleanup(
+        request.args.get("fromTime"),
+        request.args.get("toTime"),
+        role=g.api_role,
+        dry_run=request.args.get("dryRun", "").lower() == "true",
+    )
+    return jsonify(result.body), result.status
+
+
 @bp.delete("/api/proposed-tags/<activity_id>")
 @require_role(ROLE_PROPOSE)
 @write_limit

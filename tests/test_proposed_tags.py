@@ -1309,6 +1309,198 @@ class TestBatch:
         assert fake.calls == []
 
 
+class TestCleanup:
+    URL = (
+        "/api/proposed-tags/cleanup?fromTime=2026-11-23T00:00:00%2B01:00"
+        "&toTime=2026-11-24T00:00:00%2B01:00"
+    )
+
+    def clean(self, http, *, dry_run=False, headers=PROPOSE):
+        return http.post(self.URL + "&dryRun=true" * dry_run, headers=headers)
+
+    @staticmethod
+    def add_proposal(http, start, end, key="p", **overrides):
+        response = send_batch(http, item(key, start, end, **overrides))
+        assert response.status_code == 201, response.json
+        return int(response.json["results"][0]["activityId"])
+
+    @staticmethod
+    def proposals(fake):
+        return sorted(
+            (a["name"], a["start"].strftime("%H:%M:%S"), a["end"].strftime("%H:%M:%S"))
+            for a in fake.activities.values()
+            if a["name"].endswith("-proposed")
+        )
+
+    @staticmethod
+    def user_tags(fake):
+        return {
+            k: v
+            for k, v in fake.snapshot().items()
+            if not v["name"].endswith("-proposed")
+        }
+
+    @pytest.mark.parametrize(
+        ("tags", "left"),
+        [
+            # covered exactly, covered by a longer tag, covered by two tags
+            ([("15:00:00", "15:30:00")], []),
+            ([("14:50:00", "15:31:07")], []),
+            ([("15:00:00", "15:10:00"), ("15:10:00", "15:30:00")], []),
+            # less than a minute is left
+            ([("15:00:59", "15:30:00")], []),
+            # partly covered: at the start, at the end, in the middle
+            ([("14:50:00", "15:10:13")], [("15:10:13", "15:30:00")]),
+            ([("15:20:27", "15:40:00")], [("15:00:00", "15:20:27")]),
+            (
+                [("15:10:05", "15:12:09")],
+                [("15:00:00", "15:10:05"), ("15:12:09", "15:30:00")],
+            ),
+            # only touching, or zero-length: nothing to do
+            ([("14:50:00", "15:00:00")], None),
+            ([("15:10:00", "15:10:00")], None),
+        ],
+    )
+    def test_removes_what_the_user_tagged(self, client, fake, tags, left):
+        old = self.add_proposal(client, "15:00:00", "15:30:00")
+        for start, end in tags:
+            fake.add(
+                "RidersDeal, :billable", f"2026-11-23T{start}", f"2026-11-23T{end}"
+            )
+        users, calls = self.user_tags(fake), len(fake.calls)
+        dry = self.clean(client, dry_run=True)
+        assert dry.status_code == 200, dry.json
+        assert len(fake.calls) == calls
+        response = self.clean(client)
+        assert response.status_code == 200, response.json
+        assert response.json["complete"] is True
+        assert self.user_tags(fake) == users
+        if left is None:
+            assert response.json["results"] == dry.json["results"] == []
+            assert old in fake.activities
+            return
+        assert old not in fake.activities
+        assert self.proposals(fake) == [("RidersDeal-proposed", *r) for r in left]
+        (planned,), (done,) = dry.json["results"], response.json["results"]
+        assert (planned["status"], done["status"]) == ("planned", "done")
+        assert done["action"] == ("trim" if left else "delete")
+        assert done["activityId"] == str(old)
+        assert len(done["coveredBy"]) == len(tags)
+        for a, b in zip(planned["remaining"], done["remaining"], strict=True):
+            assert (a["start"], a["end"]) == (b["start"], b["end"])
+            assert a["activityId"] is None
+            assert int(b["activityId"]) in fake.activities
+        # Nothing is left to do, and the rest is still owned.
+        assert self.clean(client).json["results"] == []
+        for part in done["remaining"]:
+            path = f"/api/proposed-tags/{part['activityId']}"
+            assert client.delete(path, headers=PROPOSE).status_code == 200
+        assert self.user_tags(fake) == users
+
+    def test_leaves_everything_else_alone(self, client, fake):
+        self.add_proposal(client, "15:00:00", "15:10:00", key="other-client")
+        fake.add("Sarto, :billable", "2026-11-23T15:00:00", "2026-11-23T15:10:00")
+        promoted = self.add_proposal(client, "16:00:00", "16:10:00", key="promoted")
+        fake.activities[promoted]["name"] = "RidersDeal, :billable"
+        # Not created by the wrapper, although the name matches.
+        fake.add("RidersDeal-proposed", "2026-11-23T14:00:00", "2026-11-23T14:10:00")
+        before = fake.snapshot()
+        response = self.clean(client)
+        assert response.status_code == 200
+        assert response.json["results"] == []
+        assert fake.snapshot() == before
+
+    def test_rest_that_may_not_be_created_keeps_the_proposal(
+        self, env, fake, monkeypatch
+    ):
+        monkeypatch.delenv("PROPOSED_CLEARANCE_MINUTES")
+        http = make_app(fake).test_client()
+        self.add_proposal(http, "17:00:00", "17:30:00")
+        fake.add("RidersDeal", "2026-11-23T17:00:00", "2026-11-23T17:10:00")
+        before = fake.snapshot()
+        response = self.clean(http)
+        assert response.status_code == 200
+        assert response.json["results"][0]["status"] == "skipped"
+        assert response.json["results"][0]["error"] == "overlap"
+        assert fake.snapshot() == before
+
+    def test_failed_rest_is_reported(self, client, fake):
+        self.add_proposal(client, "15:00:00", "15:10:00", key="p1")
+        self.add_proposal(client, "16:00:00", "16:10:00", key="p2")
+        for hour in (15, 16):
+            fake.add(
+                "RidersDeal", f"2026-11-23T{hour}:00:00", f"2026-11-23T{hour}:05:00"
+            )
+        fake.reject_create = True
+        response = self.clean(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "upstream_error"
+        assert response.json["complete"] is False
+        assert statuses(response) == ["failed", "not_attempted"]
+        (rest,) = response.json["results"][0]["remaining"]
+        assert rest == {
+            "start": "2026-11-23T15:05:00+01:00",
+            "end": "2026-11-23T15:10:00+01:00",
+            "activityId": None,
+        }
+        assert len(self.proposals(fake)) == 1
+        fake.reject_create = False
+        assert statuses(self.clean(client)) == ["done"]
+
+    def test_out_of_time_continues_on_repeat(self, client, fake, monkeypatch):
+        for i, hour in enumerate((15, 16, 17)):
+            self.add_proposal(client, f"{hour}:00:00", f"{hour}:10:00", key=f"p{i}")
+            fake.add(
+                "RidersDeal", f"2026-11-23T{hour}:00:00", f"2026-11-23T{hour}:05:00"
+            )
+        clock = [1000.0]
+        monkeypatch.setattr(
+            proposed_tags,
+            "monotonic_clock",
+            SimpleNamespace(monotonic=lambda: clock[0]),
+        )
+
+        def slow(_upstream, _new_id):
+            clock[0] += 10
+
+        fake.on_create = slow  # a trim only starts with 65 of 80 s left
+        response = self.clean(client)
+        assert response.status_code == 207
+        assert response.json["complete"] is False
+        assert statuses(response) == ["done", "done", "not_attempted"]
+        assert len(self.proposals(fake)) == 3  # no rest was lost
+        assert statuses(self.clean(client)) == ["done"]
+
+    def test_damage_stops_the_cleanup_and_locks_writes(self, client, fake):
+        for i, hour in enumerate((15, 16)):
+            self.add_proposal(client, f"{hour}:00:00", f"{hour}:10:00", key=f"p{i}")
+            fake.add(
+                "RidersDeal", f"2026-11-23T{hour}:00:00", f"2026-11-23T{hour}:10:00"
+            )
+        original = fake.delete_activity
+
+        def damaging(*args, **kw):
+            fake.activities[fake.user_tag]["end"] = wall("2026-11-23T14:40:00")
+            return original(*args, **kw)
+
+        fake.delete_activity = damaging
+        response = self.clean(client)
+        assert response.status_code == 502
+        assert response.json["error"] == "integrity_failed"
+        assert statuses(response) == ["failed", "not_attempted"]
+        assert self.clean(client).json["error"] == "writes_disabled"
+
+    def test_roles_range_and_kill_switch(self, env, fake, monkeypatch):
+        monkeypatch.setenv("WRITE_ENABLED", "false")
+        http = make_app(fake).test_client()
+        assert self.clean(http, headers=READ).status_code == 403
+        assert self.clean(http, headers={}).status_code == 401
+        assert self.clean(http).json["error"] == "writes_disabled"
+        assert self.clean(http, dry_run=True).status_code == 200
+        missing = http.post("/api/proposed-tags/cleanup?dryRun=true", headers=PROPOSE)
+        assert missing.json["error"] == "invalid_range"
+
+
 class TestFreeRanges:
     @pytest.mark.parametrize(
         ("taken", "expected"),

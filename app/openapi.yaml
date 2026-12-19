@@ -251,6 +251,66 @@ components:
             required: [index, idempotencyKey, status]
       required: [complete, results]
 
+    CleanupResult:
+      type: object
+      properties:
+        complete:
+          type: boolean
+        detail:
+          type: string
+          description: Present if the cleanup stopped early.
+        error:
+          type: string
+          description: Error code, on error responses only (see ProposalError).
+        results:
+          type: array
+          description: One entry per owned proposal that overlaps a real tag of its client.
+          items:
+            type: object
+            properties:
+              activityId:
+                type: string
+              tag:
+                type: string
+              start:
+                type: string
+                format: date-time
+              end:
+                type: string
+                format: date-time
+              action:
+                type: string
+                enum: [delete, trim]
+              status:
+                type: string
+                enum: [planned, done, skipped, failed, not_attempted]
+              coveredBy:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TagActivity"
+              remaining:
+                type: array
+                description: >
+                  Free parts that are kept as new proposals. activityId is null
+                  until the part has been created.
+                items:
+                  type: object
+                  properties:
+                    start:
+                      type: string
+                      format: date-time
+                    end:
+                      type: string
+                      format: date-time
+                    activityId:
+                      type: ["string", "null"]
+              error:
+                type: string
+              detail:
+                type: string
+            required: [activityId, action, status, coveredBy, remaining]
+      required: [complete, results]
+
     HealthResponse:
       type: object
       properties:
@@ -781,6 +841,68 @@ paths:
           description: Write rate limit exceeded
         "503":
           description: audit_unavailable; resend the batch to see what was created
+
+  /api/proposed-tags/cleanup:
+    post:
+      summary: Remove redundant parts of owned proposals
+      description: >
+        Requires the propose key. Deletes owned proposals in the range (at most
+        31 days) that real tags of the same client cover. A partly covered
+        proposal is deleted and its free parts of 1 min or longer are created
+        again. If a free part could not be created under the current rules, the
+        proposal is skipped and kept. Retagged proposals, proposals of others
+        and tags of other clients are left alone. Counts as one write.
+      parameters:
+        - name: fromTime
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+        - name: toTime
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+        - name: dryRun
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["true", "false"]
+          description: When "true", only lists what would be done.
+      responses:
+        "200":
+          description: Finished, or planned on a dry run
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CleanupResult"
+        "207":
+          description: Out of time; repeat the request to continue
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CleanupResult"
+        "502":
+          description: upstream_error, integrity_rollback, integrity_failed or rollback_failed; with results if writing had started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CleanupResult"
+        "400":
+          description: invalid_range
+        "401":
+          description: Missing or invalid API key
+        "403":
+          description: role_forbidden or writes_disabled
+        "409":
+          description: overlap or day_quota, if the timeline changed during a trim (with results)
+        "429":
+          description: Write rate limit exceeded
+        "503":
+          description: audit_unavailable
 
   /api/proposed-tags/{activity_id}:
     delete:

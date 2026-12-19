@@ -117,6 +117,9 @@ CREATE_FIELDS = frozenset({"client", "start", "end", "reason", "source"})
 # One batch runs under a single operation deadline; what does not fit is
 # reported as not attempted.
 MAX_BATCH_SIZE = 20
+# Extra time a cleanup needs before it deletes a proposal to trim it: the
+# remaining part must still be created afterwards.
+TRIM_EXTRA_SECONDS = 15.0
 
 STATUS_MULTI = 207
 STATUS_BAD_REQUEST = 400
@@ -348,6 +351,39 @@ class BatchItem:
             "idempotencyKey": self.key,
             "status": self.status,
             **self.body_out,
+            **(self.error.to_json() if self.error else {}),
+        }
+
+
+@dataclass
+class CleanupItem:
+    """An owned proposal that overlaps a real tag of its client."""
+
+    target: TagActivity
+    entry: AuditEntry
+    covered_by: list[TagActivity]
+    keep: list[ProposalRequest]
+    status: str = "not_attempted"
+    created: list[dict] = field(default_factory=list)
+    error: ProposalError | None = None
+
+    def to_json(self, tz: ZoneInfo) -> dict:
+        remaining = []
+        for i, request in enumerate(self.keep):
+            done = self.created[i] if i < len(self.created) else {}
+            remaining.append(
+                {
+                    "start": from_wall(request.start_wall, tz).isoformat(),
+                    "end": from_wall(request.end_wall, tz).isoformat(),
+                    "activityId": done.get("activityId"),
+                }
+            )
+        return {
+            **self.target.to_json(tz),
+            "action": "trim" if self.keep else "delete",
+            "status": self.status,
+            "coveredBy": [a.to_json(tz) for a in self.covered_by],
+            "remaining": remaining,
             **(self.error.to_json() if self.error else {}),
         }
 
@@ -786,11 +822,14 @@ class ProposedTagService:
         return {} if deadline is None else {"deadline": deadline}
 
     @staticmethod
-    def _ensure_write_budget() -> None:
+    def _ensure_write_budget(extra_seconds: float = 0.0) -> None:
         """Only send a write while enough time is left to verify it."""
         deadline = _DEADLINE.get()
         remaining = None if deadline is None else deadline - monotonic_clock.monotonic()
-        if remaining is not None and remaining < POST_WRITE_RESERVE_SECONDS:
+        if (
+            remaining is not None
+            and remaining < POST_WRITE_RESERVE_SECONDS + extra_seconds
+        ):
             raise WriteBudgetError(
                 STATUS_BAD_GATEWAY,
                 "upstream_error",
@@ -1893,6 +1932,134 @@ class ProposedTagService:
         )
         return ProposalError(
             status, code, detail, conflicts=conflicts, upstream_status=upstream_status
+        )
+
+    # ----------------------------------------------------------------- cleanup
+
+    def cleanup(
+        self, from_raw: str | None, to_raw: str | None, *, role: str, dry_run: bool
+    ) -> Result:
+        """Remove the parts of owned proposals that the user has tagged.
+
+        A proposal covered by real tags of its client is deleted. A partly
+        covered one is deleted and its free parts are created again, because
+        there is no update operation. Parts under MIN_DURATION are dropped.
+        """
+        with self._operation():
+            self.require_writes(dry_run=dry_run)
+            start, end = self.validate_range_params(from_raw, to_raw)
+            with self._write_lock():
+                self._locked_preflight(dry_run=dry_run)
+                items = self._plan_cleanup(start, end)
+                if dry_run:
+                    for item in items:
+                        if item.error is None:
+                            item.status = "planned"
+                    return Result(200, self._cleanup_json(items, complete=True))
+                return self._run_cleanup(items, role=role)
+
+    def _cleanup_json(self, items: list[CleanupItem], *, complete: bool) -> dict:
+        tz = self.settings.tz
+        return {"complete": complete, "results": [i.to_json(tz) for i in items]}
+
+    def _plan_cleanup(self, start: datetime, end: datetime) -> list[CleanupItem]:
+        activities = self._read((start - READ_MARGIN, end + READ_MARGIN))
+        by_id = {a.activity_id: a for a in activities}
+        items = []
+        for entry in self.audit.owned_creates_in_range(start, end):
+            target = by_id.get(entry.activity_id or "")
+            if target is None or target.name != entry.name:
+                continue  # gone, or retagged by the user: no longer a proposal
+            client = entry.request.get("client")
+            covered_by = [
+                a
+                for a in activities
+                if a.start < a.end
+                and a.overlaps(target.start, target.end)
+                and client in _tag_names([a.name])
+            ]
+            if not covered_by:
+                continue
+            item = CleanupItem(target, entry, covered_by, [])
+            items.append(item)
+            others = [a for a in activities if a is not target]
+            for lo, hi in free_ranges(target.start, target.end, covered_by):
+                request = self._remaining_request(entry, lo, hi)
+                item.keep.append(request)
+                try:
+                    # Never delete what could not be created again.
+                    self._fit(request, others)
+                except ProposalError as e:
+                    item.status, item.error = "skipped", e
+                    break
+        return items
+
+    def _remaining_request(
+        self, entry: AuditEntry, start: datetime, end: datetime
+    ) -> ProposalRequest:
+        tz = self.settings.tz
+        raw: dict = {
+            **entry.request,
+            "start": from_wall(start, tz).isoformat(),
+            "end": from_wall(end, tz).isoformat(),
+            "trimmedFrom": entry.activity_id,
+        }
+        return ProposalRequest(
+            client=raw["client"],
+            name=entry.name or "",
+            start_wall=start,
+            end_wall=end,
+            reason=raw["reason"],
+            source=raw.get("source"),
+            raw=raw,
+        )
+
+    def _run_cleanup(self, items: list[CleanupItem], *, role: str) -> Result:
+        for item in items:
+            if item.status == "skipped":
+                continue
+            try:
+                self._ensure_write_budget(TRIM_EXTRA_SECONDS if item.keep else 0.0)
+                self._locked_preflight(dry_run=False)
+                self._delete_owned(item.target.activity_id, role=role)
+            except WriteBudgetError:
+                return Result(
+                    STATUS_MULTI,
+                    {
+                        **self._cleanup_json(items, complete=False),
+                        "detail": "out of time before the cleanup was finished; "
+                        "repeat the request to continue",
+                    },
+                )
+            except ProposalError as e:
+                if e.code in {"not_found", "not_owned"}:
+                    item.status, item.error = "skipped", e  # changed meanwhile
+                    continue
+                raise self._cleanup_failed(items, item, e) from e
+            for n, request in enumerate(item.keep):
+                # "/" cannot occur in a client's Idempotency-Key.
+                key = f"cleanup/{item.entry.audit_id}/{n}"
+                try:
+                    result = self._create_locked(request, key, role=role, dry_run=False)
+                except ProposalError as e:
+                    self._audit_refusal(request.raw, key, e, role=role, action="create")
+                    raise self._cleanup_failed(items, item, e) from e
+                item.created.append(result.body)
+            item.status = "done"
+        return Result(200, self._cleanup_json(items, complete=True))
+
+    def _cleanup_failed(
+        self, items: list[CleanupItem], item: CleanupItem, error: ProposalError
+    ) -> ProposalError:
+        """The error to answer with, carrying what was done so far."""
+        item.status, item.error = "failed", error
+        return ProposalError(
+            error.status,
+            error.code,
+            error.detail,
+            conflicts=error.conflicts,
+            extra=self._cleanup_json(items, complete=False),
+            upstream_status=error.upstream_status,
         )
 
     # -------------------------------------------------------------------- list
