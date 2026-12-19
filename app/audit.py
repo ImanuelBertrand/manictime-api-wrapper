@@ -49,6 +49,11 @@ _MIGRATIONS = {"intent_id": "ALTER TABLE audit ADD COLUMN intent_id INTEGER"}
 RESULT_SUCCESS = "success"
 ACTION_INTENT = "intent"
 ACTION_INTENT_CLOSED = "intent_closed"
+# A cleanup writes ACTION_TRIM with the free parts before it deletes a proposal,
+# ACTION_TRIM_PART for each part that is settled, and ACTION_TRIM_CLOSED at the end.
+ACTION_TRIM = "trim"
+ACTION_TRIM_PART = "trim_part"
+ACTION_TRIM_CLOSED = "trim_closed"
 
 
 class AuditUnavailableError(Exception):
@@ -204,14 +209,29 @@ class AuditLog:
             ).fetchone()
         return row is not None
 
+    def rows_for_intent(self, intent_id: int) -> list[AuditEntry]:
+        """All rows that refer to an intent or a trim."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit WHERE intent_id = ? ORDER BY id", (intent_id,)
+            ).fetchall()
+        return [_row_to_entry(row) for row in rows]
+
+    def open_trims(self) -> list[AuditEntry]:
+        """Trims whose free parts have not all been created again."""
+        return self._open_rows(ACTION_TRIM, ACTION_TRIM_CLOSED)
+
     def open_intents(self) -> list[AuditEntry]:
         """Intent rows without a closing row: writes with an unknown outcome."""
+        return self._open_rows(ACTION_INTENT, ACTION_INTENT_CLOSED)
+
+    def _open_rows(self, action: str, closed_by: str) -> list[AuditEntry]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM audit i WHERE i.action = ? AND NOT EXISTS ("
                 " SELECT 1 FROM audit c WHERE c.action = ? AND c.intent_id = i.id)"
                 " ORDER BY i.id",
-                (ACTION_INTENT, ACTION_INTENT_CLOSED),
+                (action, closed_by),
             ).fetchall()
         return [_row_to_entry(row) for row in rows]
 

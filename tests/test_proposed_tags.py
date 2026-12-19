@@ -6,6 +6,7 @@ labelled +00:00. With ``server_utc`` it instead behaves like a server that
 reads +00:00 as UTC and returns real offsets (the unverified prerequisite).
 """
 
+import fcntl
 import json
 import sqlite3
 from contextlib import contextmanager
@@ -1062,6 +1063,35 @@ def send_batch(http, *items, headers=PROPOSE, dry_run=False):
     return http.post(url, json={"proposals": list(items)}, headers=headers)
 
 
+LIST_DAY = (
+    "/api/proposed-tags?fromTime=2026-11-23T00:00:00%2B01:00"
+    "&toTime=2026-11-24T00:00:00%2B01:00"
+)
+
+
+def audit_rows(http, action):
+    service = http.application.extensions["proposed_tags"]
+    with sqlite3.connect(service.settings.audit_db_path) as db:
+        query = "SELECT idempotency_key, result FROM audit WHERE action = ? ORDER BY id"
+        return db.execute(query, (action,)).fetchall()
+
+
+def slow_upstream(fake, monkeypatch, seconds):
+    """Every upstream call takes ``seconds`` on a simulated clock."""
+    clock = [1000.0]
+    monkeypatch.setattr(
+        proposed_tags, "monotonic_clock", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    for name in ("get_activities", "create_activity", "delete_activity"):
+        original = getattr(fake, name)
+
+        def slow(*args, _original=original, **kw):
+            clock[0] += seconds
+            return _original(*args, **kw)
+
+        setattr(fake, name, slow)
+
+
 def statuses(response):
     return [r["status"] for r in response.json["results"]]
 
@@ -1255,7 +1285,7 @@ class TestBatch:
         response = send_batch(client, self.A, self.B, self.C)
         assert response.status_code == 207
         assert response.json["complete"] is False
-        assert "resend" in response.json["detail"]
+        assert "repeat" in response.json["detail"]
         assert statuses(response) == ["created", "created", "not_attempted"]
         again = send_batch(client, self.A, self.B, self.C)
         assert again.status_code == 201
@@ -1444,8 +1474,20 @@ class TestCleanup:
             "activityId": None,
         }
         assert len(self.proposals(fake)) == 1
+        # The refusals are on record, and the next cleanup finishes the trim.
+        failed = [r for r in audit_rows(client, "create") if r[1] != "success"]
+        assert len(failed) == proposed_tags.TRIM_ATTEMPTS
+        assert client.get(LIST_DAY, headers=READ).json["pendingTrims"] == 1
         fake.reject_create = False
-        assert statuses(self.clean(client)) == ["done"]
+        again = self.clean(client)
+        assert statuses(again) == ["done", "done"]
+        assert [r["action"] for r in again.json["results"]] == ["resume", "trim"]
+        assert self.proposals(fake) == [
+            ("RidersDeal-proposed", "15:05:00", "15:10:00"),
+            ("RidersDeal-proposed", "16:05:00", "16:10:00"),
+        ]
+        assert client.get(LIST_DAY, headers=READ).json["pendingTrims"] == 0
+        assert self.clean(client).json["results"] == []
 
     def test_out_of_time_continues_on_repeat(self, client, fake, monkeypatch):
         for i, hour in enumerate((15, 16, 17)):
@@ -1490,6 +1532,263 @@ class TestCleanup:
         assert statuses(response) == ["failed", "not_attempted"]
         assert self.clean(client).json["error"] == "writes_disabled"
 
+    def covered(self, http, fake, *hours):
+        """One proposal per hour, its first half tagged by the user."""
+        for hour in hours:
+            self.add_proposal(http, f"{hour}:00:00", f"{hour}:10:00", key=f"p{hour}")
+            fake.add(
+                "RidersDeal", f"2026-11-23T{hour}:00:00", f"2026-11-23T{hour}:05:00"
+            )
+
+    def finish(self, http, fake, *hours):
+        """Repeat the cleanup until it is complete; no free part may be lost."""
+        for _ in range(10):
+            if self.clean(http).json["complete"]:
+                break
+        assert self.proposals(fake) == [
+            ("RidersDeal-proposed", f"{h}:05:00", f"{h}:10:00") for h in hours
+        ]
+
+    @pytest.mark.parametrize("seconds", [1, 2, 4, 6, 8, 10])
+    def test_slow_upstream_loses_nothing(self, client, fake, monkeypatch, seconds):
+        self.covered(client, fake, 15, 16)
+        users = self.user_tags(fake)
+        slow_upstream(fake, monkeypatch, seconds)
+        response = self.clean(client)
+        assert response.status_code in {200, 207, 502}
+        monkeypatch.undo()
+        restarted = client  # same audit log and timeline, normal speed again
+        self.finish(restarted, fake, 15, 16)
+        assert self.user_tags(fake) == users
+
+    def test_no_progress_is_an_error(self, client, fake, monkeypatch):
+        self.covered(client, fake, 15)
+        slow_upstream(fake, monkeypatch, 10)
+        response = self.clean(client)
+        assert response.status_code == 502
+        assert "nothing was written" in response.json["detail"]
+        assert statuses(response) == ["not_attempted"]
+
+    def test_killed_between_delete_and_create(self, client, fake):
+        self.covered(client, fake, 15)
+        service = client.application.extensions["proposed_tags"]
+        original = service._create_parts
+
+        def killed(*_args, **_kw):
+            raise SystemExit(1)
+
+        service._create_parts = killed
+        with pytest.raises(SystemExit):
+            self.clean(client)
+        service._create_parts = original
+        assert self.proposals(fake) == []
+        dry = self.clean(client, dry_run=True)
+        assert [r["action"] for r in dry.json["results"]] == ["resume"]
+        assert dry.json["results"][0]["remaining"][0]["activityId"] is None
+        # Any range finishes it.
+        other_day = self.URL.replace("11-23", "11-20").replace("11-24", "11-21")
+        response = client.post(other_day, headers=PROPOSE)
+        assert statuses(response) == ["done"]
+        assert self.proposals(fake) == [("RidersDeal-proposed", "15:05:00", "15:10:00")]
+
+    def test_resume_respects_what_changed_since(self, client, fake):
+        self.covered(client, fake, 15)
+        fake.reject_create = True
+        assert self.clean(client).status_code == 502
+        fake.reject_create = False
+        fake.add("RidersDeal", "2026-11-23T15:04:00", "2026-11-23T15:07:30")
+        assert statuses(self.clean(client)) == ["done"]
+        assert self.proposals(fake) == [("RidersDeal-proposed", "15:07:30", "15:10:00")]
+
+    def test_resume_without_anything_left(self, client, fake):
+        self.covered(client, fake, 15)
+        fake.reject_create = True
+        self.clean(client)
+        fake.reject_create = False
+        fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:20:00")
+        response = self.clean(client)
+        assert statuses(response) == ["done"]
+        assert response.json["results"][0]["remaining"] == []
+        assert self.proposals(fake) == []
+        assert self.clean(client).json["results"] == []
+
+    def test_settled_part_is_not_created_again(self, client, fake):
+        self.add_proposal(client, "15:00:00", "15:30:00")
+        fake.add("RidersDeal", "2026-11-23T15:10:00", "2026-11-23T15:20:00")
+        fake.on_create = lambda up, _id: setattr(up, "reject_create", True)
+        failed = self.clean(client)
+        assert failed.status_code == 502
+        first, second = failed.json["results"][0]["remaining"]
+        assert first["activityId"] is not None
+        assert second["activityId"] is None
+        # The user decides that the first part belongs to another client.
+        fake.activities[int(first["activityId"])]["name"] = "Sarto, :billable"
+        fake.on_create, fake.reject_create = None, False
+        assert statuses(self.clean(client)) == ["done"]
+        assert self.proposals(fake) == [("RidersDeal-proposed", "15:20:00", "15:30:00")]
+
+    def test_failed_delete_is_planned_again(self, client, fake):
+        self.covered(client, fake, 15)
+        original = fake.delete_activity
+
+        def rejected(*_args, **_kw):
+            raise ManicTimeAPIError(409, "conflict")
+
+        fake.delete_activity = rejected
+        assert statuses(self.clean(client)) == ["failed"]
+        assert len(self.proposals(fake)) == 1
+        fake.delete_activity = original
+        again = self.clean(client)
+        assert [(r["action"], r["status"]) for r in again.json["results"]] == [
+            ("resume", "skipped"),
+            ("trim", "done"),
+        ]
+        self.finish(client, fake, 15)
+
+    def test_sync_during_the_create_is_retried(self, client, fake):
+        self.covered(client, fake, 15)
+        original = fake.create_activity
+        tries = []
+
+        def synced(*args, **kw):
+            tries.append(1)
+            if len(tries) == 1:
+                fake.add("Intern", "2026-11-23T20:00:00", "2026-11-23T20:05:00")
+            return original(*args, **kw)
+
+        fake.create_activity = synced
+        assert statuses(self.clean(client)) == ["done"]
+        assert len(tries) == 2
+        self.finish(client, fake, 15)
+
+    def edit_after_plan(self, http, edit):
+        """Run ``edit`` once, after the cleanup has made its plan."""
+        service = http.application.extensions["proposed_tags"]
+        original = service._plan_cleanup
+
+        def plan(*args):
+            items = original(*args)
+            edit()
+            return items
+
+        service._plan_cleanup = plan
+
+    def test_real_tag_removed_after_the_plan(self, client, fake):
+        self.add_proposal(client, "15:00:00", "15:10:00")
+        tag = fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:05:00")
+
+        def remove():
+            del fake.activities[tag]
+            fake.change += 1
+
+        self.edit_after_plan(client, remove)
+        response = self.clean(client)
+        assert statuses(response) == ["skipped"]
+        assert response.json["results"][0]["error"] == "changed"
+        assert self.proposals(fake) == [("RidersDeal-proposed", "15:00:00", "15:10:00")]
+
+    @pytest.mark.parametrize("change", ["move", "retag", "delete"])
+    def test_proposal_changed_after_the_plan(self, client, fake, change):
+        old = self.add_proposal(client, "15:00:00", "15:10:00")
+        fake.add("RidersDeal", "2026-11-23T15:00:00", "2026-11-23T15:05:00")
+
+        def edit():
+            if change == "move":
+                fake.activities[old] |= {
+                    "start": wall("2026-11-23T17:00:00"),
+                    "end": wall("2026-11-23T17:10:00"),
+                }
+            elif change == "retag":
+                fake.activities[old]["name"] = "Sarto, :billable"
+            else:
+                del fake.activities[old]
+            fake.change += 1
+
+        self.edit_after_plan(client, lambda: (edit(), expected.update(fake.snapshot())))
+        expected = {}
+        assert statuses(self.clean(client)) == ["skipped"]
+        assert fake.snapshot() == expected
+
+    def test_parts_are_checked_against_the_quota_together(self, client, fake):
+        old = self.add_proposal(client, "15:00:00", "15:10:00")
+        # The user made it longer: 2 x 40 min would remain, the quota is 60.
+        fake.activities[old]["end"] = wall("2026-11-23T16:40:00")
+        fake.add("RidersDeal", "2026-11-23T15:40:00", "2026-11-23T16:00:00")
+        before = fake.snapshot()
+        for dry_run in (True, False):
+            response = self.clean(client, dry_run=dry_run)
+            assert statuses(response) == ["skipped"]
+            assert response.json["results"][0]["error"] == "day_quota"
+        assert fake.snapshot() == before
+
+    def test_quota_counts_the_whole_day(self, client, fake):
+        self.covered(client, fake, 15)
+        fake.add("Sarto-proposed", "2026-11-24T02:00:00", "2026-11-24T02:58:00")
+        url = self.URL.replace("11-24T00", "11-23T15:10:00%2B01:00&x=")
+        response = client.post(url + "&dryRun=true", headers=PROPOSE)
+        assert response.json["results"][0]["error"] == "day_quota"
+
+    def test_fractional_proposal_is_rounded_inwards(self, client, fake):
+        old = self.add_proposal(client, "15:00:00", "15:10:00")
+        fake.activities[old] |= {
+            "start": wall("2026-11-23T15:00:00.500000"),
+            "end": wall("2026-11-23T15:10:00.500000"),
+        }
+        original = fake.entity
+
+        def precise(activity_id):
+            entity, a = original(activity_id), fake.activities[activity_id]
+            entity["values"]["timeInterval"]["duration"] = (
+                a["end"] - a["start"]
+            ).total_seconds()
+            return entity
+
+        fake.entity = precise
+        fake.add("RidersDeal", "2026-11-23T15:04:00", "2026-11-23T15:05:00")
+        assert statuses(self.clean(client)) == ["done"]
+        assert self.proposals(fake) == [
+            ("RidersDeal-proposed", "15:00:01", "15:04:00"),
+            ("RidersDeal-proposed", "15:05:00", "15:10:00"),
+        ]
+
+    def test_removed_client_is_deleted_but_not_created(self, client, fake, monkeypatch):
+        self.covered(client, fake, 15)
+        self.add_proposal(client, "16:00:00", "16:10:00", key="full")
+        fake.add("RidersDeal", "2026-11-23T16:00:00", "2026-11-23T16:10:00")
+        monkeypatch.setenv("PROPOSED_CLIENTS", "Sarto")
+        response = self.clean(make_app(fake).test_client())
+        assert statuses(response) == ["skipped", "done"]
+        assert response.json["results"][0]["error"] == "tag_not_allowed"
+        assert self.proposals(fake) == [("RidersDeal-proposed", "15:00:00", "15:10:00")]
+
+    def test_other_proposal_on_the_free_part(self, client, fake):
+        self.covered(client, fake, 15)
+        fake.add("RidersDeal-proposed", "2026-11-23T15:08:00", "2026-11-23T15:20:00")
+        for dry_run in (True, False):
+            response = self.clean(client, dry_run=dry_run)
+            (part,) = response.json["results"][0]["remaining"]
+            assert part["start"] == "2026-11-23T15:05:00+01:00"
+            assert part["end"] == "2026-11-23T15:08:00+01:00"
+        assert ("RidersDeal-proposed", "15:05:00", "15:08:00") in self.proposals(fake)
+
+    def test_similar_client_names_do_not_count(self, client, fake):
+        self.add_proposal(client, "15:00:00", "15:10:00")
+        for name in ("RidersDeal2", "New RidersDeal", "ridersdeal"):
+            fake.add(name, "2026-11-23T15:00:00", "2026-11-23T15:10:00")
+        assert self.clean(client).json["results"] == []
+
+    def test_lock_set_during_the_cleanup_stops_it(self, app, client, fake):
+        self.covered(client, fake, 15, 16)
+        fake.on_create = lambda *_: lock_flag(app).write_text("{}")
+        response = self.clean(client)
+        assert response.status_code == 403
+        assert statuses(response) == ["done", "failed"]
+        assert len(self.proposals(fake)) == 2
+
+    def test_cleanup_counts_as_one_write(self, client):
+        codes = [self.clean(client, dry_run=True).status_code for _ in range(11)]
+        assert codes == [200] * 10 + [429]
+
     def test_roles_range_and_kill_switch(self, env, fake, monkeypatch):
         monkeypatch.setenv("WRITE_ENABLED", "false")
         http = make_app(fake).test_client()
@@ -1499,6 +1798,129 @@ class TestCleanup:
         assert self.clean(http, dry_run=True).status_code == 200
         missing = http.post("/api/proposed-tags/cleanup?dryRun=true", headers=PROPOSE)
         assert missing.json["error"] == "invalid_range"
+
+
+class TestBatchLimits:
+    @staticmethod
+    def spread(count, days=1):
+        first = datetime(2026, 11, 29, tzinfo=TZ)
+        batch = []
+        for i in range(count):
+            day = (first - timedelta(days=i * days)).date().isoformat()
+            batch.append(
+                item(f"d{i}", "0", "0")
+                | {"start": f"{day}T10:00:00+01:00", "end": f"{day}T10:05:00+01:00"}
+            )
+        return batch
+
+    def test_too_many_separate_days(self, env, fake, monkeypatch):
+        monkeypatch.setenv("PROPOSED_MAX_AGE_DAYS", "30")
+        monkeypatch.delenv("PROPOSED_WRITES_PER_MINUTE")
+        http = make_app(fake).test_client()
+        response = send_batch(http, *self.spread(6, days=4))
+        assert response.status_code == 400
+        assert "split the batch" in response.json["detail"]
+        assert fake.calls == []
+        assert send_batch(http, *self.spread(5, days=4)).status_code == 201
+
+    def test_neighbouring_days_are_one_group(self, client, fake):
+        reads = []
+        original = fake.get_activities
+        fake.get_activities = lambda *a, **kw: (reads.append(1), original(*a, **kw))[1]
+        assert send_batch(client, *self.spread(8), dry_run=True).status_code == 200
+        assert len(reads) == 1
+
+    def test_merge_windows(self):
+        def w(lo, hi):
+            return (datetime(2026, 11, lo), datetime(2026, 11, hi))  # noqa: DTZ001
+
+        merged = proposed_tags._merge_windows([w(5, 7), w(1, 10), w(2, 3), w(10, 12)])
+        assert merged == [w(1, 12)]
+        assert proposed_tags._merge_windows([w(5, 6), w(1, 2)]) == [w(1, 2), w(5, 6)]
+
+    def test_no_progress_is_an_error(self, client, fake, monkeypatch):
+        slow_upstream(fake, monkeypatch, 31)
+        response = send_batch(client, TestBatch.A)
+        assert response.status_code == 502
+        assert "nothing was written" in response.json["detail"]
+        assert statuses(response) == ["not_attempted"]
+        assert creates(fake) == []
+
+    def test_everything_is_audited(self, client, fake):
+        send_batch(client, TestBatch.A, item("bad", "14:00:00", "14:10:00"))
+        assert audit_rows(client, "create") == [("bad", "overlap")]
+        send_batch(client, TestBatch.A, TestBatch.B, dry_run=True)
+        assert audit_rows(client, "dry_run") == [("a", "success"), ("b", "success")]
+        fake.reject_create = True
+        send_batch(client, TestBatch.A)
+        assert audit_rows(client, "create")[1:] == [("a", "upstream_error")]
+
+    def test_budget_is_not_used_without_the_propose_key(self, client):
+        for headers in (READ, {}):
+            for _ in range(12):
+                assert send_batch(client, TestBatch.A, headers=headers).status_code in {
+                    401,
+                    403,
+                }
+        assert send_batch(client, TestBatch.A).status_code == 201
+
+    @pytest.mark.parametrize("path", ["", "/batch"])
+    def test_deeply_nested_json_is_refused(self, client, path):
+        response = client.post(
+            f"/api/proposed-tags{path}",
+            data="[" * 15000,
+            headers={**PROPOSE, "Idempotency-Key": "k"},
+            content_type="application/json",
+        )
+        assert response.status_code == 400
+
+
+class TestBusy:
+    def test_waits_only_briefly_for_the_lock(self, app, client, fake, monkeypatch):
+        monkeypatch.setattr(proposed_tags, "LOCK_WAIT_SECONDS", 0.05)
+        service = app.extensions["proposed_tags"]
+        with service._thread_lock:
+            response = propose(client)
+        assert response.status_code == 503
+        assert response.json["error"] == "busy"
+        assert response.headers["Retry-After"] == "5"
+        assert creates(fake) == []
+        assert propose(client).status_code == 201
+
+    def test_only_one_request_waits(self, app, client):
+        service = app.extensions["proposed_tags"]
+        for _ in range(proposed_tags.WRITE_SLOTS):
+            assert service._write_slots.acquire(blocking=False)
+        assert send_batch(client, TestBatch.A).json["error"] == "busy"
+        assert client.get("/health?deep=true").json["writes"]["enabled"] is True
+        for _ in range(proposed_tags.WRITE_SLOTS):
+            service._write_slots.release()
+        assert send_batch(client, TestBatch.A).status_code == 201
+
+    def test_lock_held_by_another_container(self, app, client, monkeypatch):
+        monkeypatch.setattr(proposed_tags, "LOCK_WAIT_SECONDS", 0.05)
+        path = app.extensions["proposed_tags"].settings.audit_db_path
+        with path.with_name(path.name + ".lock").open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            assert propose(client).json["error"] == "busy"
+        assert propose(client).status_code == 201
+
+    def test_waiting_does_not_use_up_the_deadline(self, app, client, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(
+            proposed_tags,
+            "monotonic_clock",
+            SimpleNamespace(monotonic=lambda: clock[0]),
+        )
+        service = app.extensions["proposed_tags"]
+        original = service._lock_file
+
+        def waited(*args):
+            clock[0] += 40
+            original(*args)
+
+        service._lock_file = waited
+        assert propose(client).status_code == 201
 
 
 class TestFreeRanges:

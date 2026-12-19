@@ -24,9 +24,16 @@ write_limit = limiter.shared_limit(_write_limit, scope="proposed-writes")
 MAX_BATCH_BYTES = 128 * 1024
 
 
+def _json_body() -> object:
+    try:
+        return request.get_json(silent=True)
+    except RecursionError:  # absurdly nested JSON
+        return None
+
+
 def _batch_body() -> object:
     request.max_content_length = MAX_BATCH_BYTES
-    return request.get_json(silent=True)
+    return _json_body()
 
 
 def _batch_cost() -> int:
@@ -49,7 +56,11 @@ def _service() -> ProposedTagService:
 
 @bp.errorhandler(ProposalError)
 def handle_proposal_error(error: ProposalError):
-    return jsonify(error.to_json()), error.status
+    response = jsonify(error.to_json())
+    response.status_code = error.status
+    if error.code == "busy":
+        response.headers["Retry-After"] = "5"
+    return response
 
 
 @bp.errorhandler(AuditUnavailableError)
@@ -83,7 +94,7 @@ def list_proposed_tags():
 def create_proposed_tag():
     service = _service()
     result = service.create(
-        request.get_json(silent=True),
+        _json_body(),
         request.headers.get("Idempotency-Key"),
         role=g.api_role,
         dry_run=request.args.get("dryRun", "").lower() == "true",

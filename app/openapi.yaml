@@ -55,6 +55,8 @@ components:
             - overlap
             - day_quota
             - batch_refused
+            - busy
+            - changed
             - upstream_error
             - integrity_rollback
             - integrity_failed
@@ -176,7 +178,8 @@ components:
           minItems: 1
           maxItems: 20
           description: >
-            At most 20, or PROPOSED_WRITES_PER_MINUTE if that is lower. Each
+            At most 20, or PROPOSED_WRITES_PER_MINUTE if that is lower, in at
+            most 5 separate groups of days. Each
             item is a ProposalCreate plus its own idempotencyKey.
           items:
             type: object
@@ -280,10 +283,14 @@ components:
                 format: date-time
               action:
                 type: string
-                enum: [delete, trim]
+                enum: [delete, trim, resume]
+                description: resume finishes a trim that was interrupted earlier.
               status:
                 type: string
-                enum: [planned, done, skipped, failed, not_attempted]
+                enum: [planned, done, pending, skipped, failed, not_attempted]
+                description: >
+                  pending: deleted, but not all free parts are created yet; the
+                  next cleanup does that.
               coveredBy:
                 type: array
                 items:
@@ -291,8 +298,8 @@ components:
               remaining:
                 type: array
                 description: >
-                  Free parts that are kept as new proposals. activityId is null
-                  until the part has been created.
+                  Free parts that are kept as new proposals, with the stored
+                  times. activityId is null until the part has been created.
                 items:
                   type: object
                   properties:
@@ -534,6 +541,9 @@ paths:
                               type: array
                               items:
                                 type: object
+                  pendingTrims:
+                    type: integer
+                    description: Interrupted cleanups; any cleanup request finishes them.
         "400":
           description: invalid_range
           content:
@@ -554,7 +564,7 @@ paths:
                 $ref: "#/components/schemas/ProposalError"
         "503":
           description: >
-            audit_unavailable — the audit log cannot be opened;
+            audit_unavailable (the audit log cannot be opened);
             not_configured — TAGS_TIMELINE_KEY is missing or invalid
           content:
             application/json:
@@ -675,7 +685,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProposalError"
         "503":
-          description: audit_unavailable — the audit log cannot be opened
+          description: audit_unavailable (the audit log cannot be opened) or busy (see Retry-After)
           content:
             application/json:
               schema:
@@ -762,7 +772,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProposalError"
         "503":
-          description: audit_unavailable — the audit log cannot be opened
+          description: audit_unavailable (the audit log cannot be opened) or busy (see Retry-After)
           content:
             application/json:
               schema:
@@ -840,7 +850,7 @@ paths:
         "429":
           description: Write rate limit exceeded
         "503":
-          description: audit_unavailable; resend the batch to see what was created
+          description: busy (see Retry-After), or audit_unavailable; then resend the batch to see what was created
 
   /api/proposed-tags/cleanup:
     post:
@@ -849,8 +859,9 @@ paths:
         Requires the propose key. Deletes owned proposals in the range (at most
         31 days) that real tags of the same client cover. A partly covered
         proposal is deleted and its free parts of 1 min or longer are created
-        again. If a free part could not be created under the current rules, the
-        proposal is skipped and kept. Retagged proposals, proposals of others
+        again; if that is interrupted, the next cleanup finishes it. If a free
+        part could not be created under the current rules, the proposal is
+        skipped and kept. Retagged proposals, proposals of others
         and tags of other clients are left alone. Counts as one write.
       parameters:
         - name: fromTime
@@ -902,7 +913,7 @@ paths:
         "429":
           description: Write rate limit exceeded
         "503":
-          description: audit_unavailable
+          description: busy (see Retry-After) or audit_unavailable
 
   /api/proposed-tags/{activity_id}:
     delete:
@@ -966,7 +977,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProposalError"
         "503":
-          description: audit_unavailable — the audit log cannot be opened
+          description: audit_unavailable (the audit log cannot be opened) or busy (see Retry-After)
           content:
             application/json:
               schema:

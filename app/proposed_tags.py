@@ -41,12 +41,13 @@ import os
 import re
 import threading
 import time as monotonic_clock
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import IO, TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -55,6 +56,9 @@ from flask import current_app
 from .audit import (
     ACTION_INTENT,
     ACTION_INTENT_CLOSED,
+    ACTION_TRIM,
+    ACTION_TRIM_CLOSED,
+    ACTION_TRIM_PART,
     RESULT_SUCCESS,
     AuditEntry,
     AuditLog,
@@ -117,9 +121,18 @@ CREATE_FIELDS = frozenset({"client", "start", "end", "reason", "source"})
 # One batch runs under a single operation deadline; what does not fit is
 # reported as not attempted.
 MAX_BATCH_SIZE = 20
-# Extra time a cleanup needs before it deletes a proposal to trim it: the
-# remaining part must still be created afterwards.
+# The plan needs one read per group of days; leave enough time for writes.
+MAX_BATCH_GROUPS = 5
+# Extra time per free part before a cleanup deletes a proposal to trim it. If it
+# still runs out, the parts are on record and the next cleanup creates them.
 TRIM_EXTRA_SECONDS = 15.0
+MAX_TRIM_EXTRA_SECONDS = 25.0
+TRIM_ATTEMPTS = 3
+# One write runs and at most one waits, so reads and /health keep their threads
+# (gunicorn has 4). Others are answered with 503 busy.
+WRITE_SLOTS = 2
+LOCK_WAIT_SECONDS = 10.0
+LOCK_POLL_SECONDS = 0.05
 
 STATUS_MULTI = 207
 STATUS_BAD_REQUEST = 400
@@ -356,34 +369,60 @@ class BatchItem:
 
 
 @dataclass
+class TrimPart:
+    """A free part of a trimmed proposal that is created again."""
+
+    number: int
+    request: ProposalRequest
+    settled: bool = False
+    error: ProposalError | None = None
+    created: list[dict] = field(default_factory=list)
+
+    def to_json(self, tz: ZoneInfo) -> list[dict]:
+        if self.created:
+            return [
+                {k: c[k] for k in ("start", "end", "activityId")} for c in self.created
+            ]
+        return [
+            {
+                "start": from_wall(self.request.start_wall, tz).isoformat(),
+                "end": from_wall(self.request.end_wall, tz).isoformat(),
+                "activityId": None,
+            }
+        ]
+
+
+@dataclass
 class CleanupItem:
     """An owned proposal that overlaps a real tag of its client."""
 
     target: TagActivity
-    entry: AuditEntry
-    covered_by: list[TagActivity]
-    keep: list[ProposalRequest]
+    entry: AuditEntry | None
+    parts: list[TrimPart]
+    covered_by: list[TagActivity] = field(default_factory=list)
+    trim_id: int | None = None
+    resumed: bool = False
     status: str = "not_attempted"
-    created: list[dict] = field(default_factory=list)
     error: ProposalError | None = None
 
+    @property
+    def action(self) -> str:
+        if self.resumed:
+            return "resume"
+        return "trim" if self.parts else "delete"
+
     def to_json(self, tz: ZoneInfo) -> dict:
-        remaining = []
-        for i, request in enumerate(self.keep):
-            done = self.created[i] if i < len(self.created) else {}
-            remaining.append(
-                {
-                    "start": from_wall(request.start_wall, tz).isoformat(),
-                    "end": from_wall(request.end_wall, tz).isoformat(),
-                    "activityId": done.get("activityId"),
-                }
-            )
         return {
             **self.target.to_json(tz),
-            "action": "trim" if self.keep else "delete",
+            "action": self.action,
             "status": self.status,
             "coveredBy": [a.to_json(tz) for a in self.covered_by],
-            "remaining": remaining,
+            "remaining": [
+                piece
+                for part in self.parts
+                if part.created or part.error or not part.settled
+                for piece in part.to_json(tz)
+            ],
             **(self.error.to_json() if self.error else {}),
         }
 
@@ -482,6 +521,7 @@ class ProposedTagService:
         self._clear_cache = clear_cache
         self.now = now or (lambda: datetime.now(UTC))
         self._thread_lock = threading.Lock()
+        self._write_slots = threading.BoundedSemaphore(WRITE_SLOTS)
         self._upstream_ready = False
         self._upstream_failure: tuple[float, str] | None = None
         # Set when the flag file could not be written: writes stay locked in
@@ -715,15 +755,48 @@ class ProposedTagService:
 
     @contextmanager
     def _write_lock(self) -> Generator[None]:
+        """Serialise writes; answer 503 busy instead of waiting for long.
+
+        The operation deadline starts again once the lock is held, so time
+        spent waiting does not count against the write.
+        """
         lock_path = self.settings.audit_db_path.with_name(
             self.settings.audit_db_path.name + ".lock"
         )
-        with self._thread_lock, lock_path.open("a") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+        give_up = monotonic_clock.monotonic() + LOCK_WAIT_SECONDS
+        if not self._write_slots.acquire(blocking=False):
+            raise _busy()
+        try:
+            if not self._thread_lock.acquire(timeout=LOCK_WAIT_SECONDS):
+                raise _busy()
             try:
-                yield
+                with lock_path.open("a") as handle:
+                    self._lock_file(handle, give_up)
+                    try:
+                        if _DEADLINE.get() is not None:
+                            _DEADLINE.set(
+                                monotonic_clock.monotonic() + OPERATION_BUDGET_SECONDS
+                            )
+                        yield
+                    finally:
+                        fcntl.flock(handle, fcntl.LOCK_UN)
             finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                self._thread_lock.release()
+        finally:
+            self._write_slots.release()
+
+    @staticmethod
+    def _lock_file(handle: IO[str], give_up: float) -> None:
+        """Only contended while two containers overlap, e.g. during a deploy."""
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if monotonic_clock.monotonic() >= give_up:
+                    raise _busy() from None
+                monotonic_clock.sleep(LOCK_POLL_SECONDS)
+            else:
+                return
 
     def _locked_preflight(self, *, dry_run: bool) -> None:
         """Re-check under the write lock: state may have changed while waiting."""
@@ -1249,9 +1322,17 @@ class ProposedTagService:
                 )
 
     def _plan_on_timeline(self, todo: list[tuple[BatchItem, ProposalRequest]]) -> None:
-        activities = self._read_windows(
+        windows = _merge_windows(
             [self._window(r.start_wall, r.end_wall) for _, r in todo]
         )
+        if len(windows) > MAX_BATCH_GROUPS:
+            raise ProposalError(
+                STATUS_BAD_REQUEST,
+                "invalid_request",
+                f"the proposals fall into {len(windows)} separate groups of days "
+                f"(at most {MAX_BATCH_GROUPS}); split the batch",
+            )
+        activities = self._read_windows(windows)
         for item, request in todo:
             window = self._window(request.start_wall, request.end_wall)
             try:
@@ -1275,15 +1356,8 @@ class ProposedTagService:
     def _read_windows(
         self, windows: list[tuple[datetime, datetime]]
     ) -> list[TagActivity]:
-        """Activities in all windows, with one read per group that overlaps."""
-        merged: list[tuple[datetime, datetime]] = []
-        for lo, hi in sorted(windows):
-            if merged and lo <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
-            else:
-                merged.append((lo, hi))
-        # An activity reaching into two groups is read twice.
-        by_id = {a.activity_id: a for window in merged for a in self._read(window)}
+        # An activity reaching into two windows is read twice.
+        by_id = {a.activity_id: a for window in windows for a in self._read(window)}
         return list(by_id.values())
 
     def _write_batch(self, items: list[BatchItem], *, role: str) -> Result:
@@ -1300,15 +1374,12 @@ class ProposedTagService:
                 result = self._create_locked(
                     item.request, item.key, role=role, dry_run=False
                 )
-            except WriteBudgetError:
+            except WriteBudgetError as e:
                 # Nothing was sent for this one; a resend continues here.
-                return Result(
-                    STATUS_MULTI,
-                    {
-                        **_batch_json(items, complete=False),
-                        "detail": "out of time before all proposals were written; "
-                        "resend the same batch to continue, or use smaller batches",
-                    },
+                return _out_of_time(
+                    _batch_json(items, complete=False),
+                    e,
+                    progress=any(i.status == "created" for i in items),
                 )
             except ProposalError as e:
                 item.refuse(
@@ -1735,7 +1806,14 @@ class ProposedTagService:
                     raise
         return {"deleted": deleted, "skipped": skipped}
 
-    def _delete_owned(self, activity_id: str, *, role: str) -> dict:
+    def _delete_owned(
+        self,
+        activity_id: str,
+        *,
+        role: str,
+        read: tuple[tuple[datetime, datetime], TimelineSnapshot] | None = None,
+    ) -> dict:
+        """Delete an owned proposal, based on ``read`` (window, snapshot) if given."""
         entry = self.audit.owned_create(activity_id)
         if entry is None or entry.start_wall is None or entry.end_wall is None:
             raise self._delete_error(
@@ -1746,8 +1824,11 @@ class ProposedTagService:
                 code="not_owned",
                 detail="activity was not created by this wrapper",
             )
-        window = self._window(entry.start_wall, entry.end_wall)
-        snapshot = self._read_snapshot(window)
+        if read is None:
+            window = self._window(entry.start_wall, entry.end_wall)
+            snapshot = self._read_snapshot(window)
+        else:
+            window, snapshot = read
         last_change_id = _require_change_id(snapshot)
         before = snapshot.activities
         target = next((a for a in before if a.activity_id == activity_id), None)
@@ -1943,70 +2024,105 @@ class ProposedTagService:
 
         A proposal covered by real tags of its client is deleted. A partly
         covered one is deleted and its free parts are created again, because
-        there is no update operation. Parts under MIN_DURATION are dropped.
+        there is no update operation. The parts are recorded before the delete:
+        if the trim is interrupted, the next cleanup (of any range) finishes it.
         """
         with self._operation():
             self.require_writes(dry_run=dry_run)
             start, end = self.validate_range_params(from_raw, to_raw)
             with self._write_lock():
                 self._locked_preflight(dry_run=dry_run)
-                items = self._plan_cleanup(start, end)
+                items = [self._open_trim(row) for row in self.audit.open_trims()]
                 if dry_run:
+                    items += self._plan_cleanup(start, end)
                     for item in items:
                         if item.error is None:
                             item.status = "planned"
                     return Result(200, self._cleanup_json(items, complete=True))
-                return self._run_cleanup(items, role=role)
+                return self._run_cleanup(items, start, end, role=role)
 
     def _cleanup_json(self, items: list[CleanupItem], *, complete: bool) -> dict:
         tz = self.settings.tz
         return {"complete": complete, "results": [i.to_json(tz) for i in items]}
 
     def _plan_cleanup(self, start: datetime, end: datetime) -> list[CleanupItem]:
-        activities = self._read((start - READ_MARGIN, end + READ_MARGIN))
-        by_id = {a.activity_id: a for a in activities}
+        entries = self.audit.owned_creates_in_range(start, end)
+        windows = [
+            self._window(e.start_wall, e.end_wall)
+            for e in entries
+            if e.start_wall and e.end_wall
+        ]
+        if not windows:
+            return []
+        activities = self._read(
+            (min(lo for lo, _ in windows), max(hi for _, hi in windows))
+        )
         items = []
-        for entry in self.audit.owned_creates_in_range(start, end):
-            target = by_id.get(entry.activity_id or "")
-            if target is None or target.name != entry.name:
-                continue  # gone, or retagged by the user: no longer a proposal
-            client = entry.request.get("client")
-            covered_by = [
-                a
-                for a in activities
-                if a.start < a.end
-                and a.overlaps(target.start, target.end)
-                and client in _tag_names([a.name])
-            ]
-            if not covered_by:
+        for entry in entries:
+            item = self._plan_item(entry, activities)
+            if item is None:
                 continue
-            item = CleanupItem(target, entry, covered_by, [])
             items.append(item)
-            others = [a for a in activities if a is not target]
-            for lo, hi in free_ranges(target.start, target.end, covered_by):
-                request = self._remaining_request(entry, lo, hi)
-                item.keep.append(request)
-                try:
-                    # Never delete what could not be created again.
-                    self._fit(request, others)
-                except ProposalError as e:
-                    item.status, item.error = "skipped", e
-                    break
+            if item.error is None:
+                # Later items are planned as if this one was done.
+                activities = [
+                    *(a for a in activities if a is not item.target),
+                    *_planned_parts(item),
+                ]
         return items
 
-    def _remaining_request(
-        self, entry: AuditEntry, start: datetime, end: datetime
+    def _plan_item(
+        self, entry: AuditEntry, activities: list[TagActivity]
+    ) -> CleanupItem | None:
+        """What to do with one proposal, or None if nothing covers it."""
+        target = next(
+            (a for a in activities if a.activity_id == entry.activity_id), None
+        )
+        if target is None or target.name != entry.name:
+            return None  # gone, or retagged by the user: no longer a proposal
+        client = entry.request.get("client")
+        others = [a for a in activities if a is not target]
+        near = [
+            a
+            for a in others
+            if a.start < a.end and a.overlaps(target.start, target.end)
+        ]
+        covered_by = [a for a in near if client in _tag_names([a.name])]
+        if not covered_by:
+            return None
+        taken = covered_by + [a for a in near if a.name == target.name]
+        item = CleanupItem(target, entry, [], covered_by)
+        lo, hi = _whole_seconds_inside(target.start, target.end)
+        for number, (part_lo, part_hi) in enumerate(free_ranges(lo, hi, taken)):
+            request = self._part_request(
+                {**entry.request, "trimmedFrom": entry.activity_id},
+                target.name,
+                part_lo,
+                part_hi,
+            )
+            item.parts.append(TrimPart(number, request))
+        try:
+            # Never delete what could not be created again.
+            for part in item.parts:
+                self._check_part_allowed(part.request)
+                self._fit(part.request, others)
+                others.append(_planned_part(part))
+        except ProposalError as e:
+            item.status, item.error = "skipped", e
+        return item
+
+    def _part_request(
+        self, raw: dict, name: str, start: datetime, end: datetime
     ) -> ProposalRequest:
         tz = self.settings.tz
-        raw: dict = {
-            **entry.request,
+        raw = {
+            **raw,
             "start": from_wall(start, tz).isoformat(),
             "end": from_wall(end, tz).isoformat(),
-            "trimmedFrom": entry.activity_id,
         }
         return ProposalRequest(
             client=raw["client"],
-            name=entry.name or "",
+            name=name,
             start_wall=start,
             end_wall=end,
             reason=raw["reason"],
@@ -2014,53 +2130,225 @@ class ProposedTagService:
             raw=raw,
         )
 
-    def _run_cleanup(self, items: list[CleanupItem], *, role: str) -> Result:
-        for item in items:
-            if item.status == "skipped":
-                continue
-            try:
-                self._ensure_write_budget(TRIM_EXTRA_SECONDS if item.keep else 0.0)
+    def _check_part_allowed(self, request: ProposalRequest) -> None:
+        """The allowlist or the suffix may have changed since the proposal."""
+        if (
+            request.client not in self.settings.clients
+            or request.name != f"{request.client}{self.settings.suffix}"
+        ):
+            raise ProposalError(
+                STATUS_CONFLICT,
+                "tag_not_allowed",
+                "the proposal no longer matches the allowlist or the suffix, so "
+                "its free part cannot be created",
+            )
+
+    def _open_trim(self, row: AuditEntry) -> CleanupItem:
+        """An interrupted trim: the parts that are not settled yet."""
+        tz = self.settings.tz
+        settled = {
+            e.request.get("part")
+            for e in self.audit.rows_for_intent(row.audit_id)
+            if e.action == ACTION_TRIM_PART
+        }
+        parts = []
+        for number, raw in enumerate(row.request["parts"]):
+            if number not in settled:
+                lo = to_wall(parse_offset_datetime(raw["start"], "start"), tz)
+                hi = to_wall(parse_offset_datetime(raw["end"], "end"), tz)
+                request = self._part_request(raw, row.name or "", lo, hi)
+                parts.append(TrimPart(number, request))
+        if row.start_wall is None or row.end_wall is None:  # pragma: no cover
+            msg = "trim row without a range"
+            raise RuntimeError(msg)
+        target = TagActivity(
+            row.activity_id or "", row.name or "", row.start_wall, row.end_wall
+        )
+        return CleanupItem(
+            target, None, parts, trim_id=row.audit_id, resumed=True, status="pending"
+        )
+
+    def _run_cleanup(
+        self, items: list[CleanupItem], start: datetime, end: datetime, *, role: str
+    ) -> Result:
+        current: CleanupItem | None = None
+        try:
+            for current in items:
                 self._locked_preflight(dry_run=False)
-                self._delete_owned(item.target.activity_id, role=role)
-            except WriteBudgetError:
-                return Result(
-                    STATUS_MULTI,
-                    {
-                        **self._cleanup_json(items, complete=False),
-                        "detail": "out of time before the cleanup was finished; "
-                        "repeat the request to continue",
-                    },
-                )
-            except ProposalError as e:
-                if e.code in {"not_found", "not_owned"}:
-                    item.status, item.error = "skipped", e  # changed meanwhile
-                    continue
-                raise self._cleanup_failed(items, item, e) from e
-            for n, request in enumerate(item.keep):
-                # "/" cannot occur in a client's Idempotency-Key.
-                key = f"cleanup/{item.entry.audit_id}/{n}"
-                try:
-                    result = self._create_locked(request, key, role=role, dry_run=False)
-                except ProposalError as e:
-                    self._audit_refusal(request.raw, key, e, role=role, action="create")
-                    raise self._cleanup_failed(items, item, e) from e
-                item.created.append(result.body)
-            item.status = "done"
+                self._resume_trim(current, role=role)
+            planned = self._plan_cleanup(start, end)
+            first = len(items)
+            items += planned
+            for i in range(first, len(items)):
+                current = items[i]
+                if current.error is None:
+                    self._locked_preflight(dry_run=False)
+                    self._clean_item(items, i, role=role)
+        except WriteBudgetError as e:
+            return _out_of_time(
+                self._cleanup_json(items, complete=False),
+                e,
+                progress=any(
+                    i.status == "done" or (i.status == "pending" and not i.resumed)
+                    for i in items
+                ),
+            )
+        except ProposalError as e:
+            # _clean_item may have replaced the item by its current state.
+            for item in items:
+                if current and item.target.activity_id == current.target.activity_id:
+                    item.status, item.error = "failed", e
+            raise ProposalError(
+                e.status,
+                e.code,
+                e.detail,
+                conflicts=e.conflicts,
+                extra=self._cleanup_json(items, complete=False),
+                upstream_status=e.upstream_status,
+            ) from e
         return Result(200, self._cleanup_json(items, complete=True))
 
-    def _cleanup_failed(
-        self, items: list[CleanupItem], item: CleanupItem, error: ProposalError
-    ) -> ProposalError:
-        """The error to answer with, carrying what was done so far."""
-        item.status, item.error = "failed", error
-        return ProposalError(
-            error.status,
-            error.code,
-            error.detail,
-            conflicts=error.conflicts,
-            extra=self._cleanup_json(items, complete=False),
-            upstream_status=error.upstream_status,
+    def _clean_item(self, items: list[CleanupItem], index: int, *, role: str) -> None:
+        """Plan again from the read whose change id goes with the delete.
+
+        The user may have moved the proposal or the real tag since the plan.
+        """
+        planned = items[index]
+        window = self._window(planned.target.start, planned.target.end)
+        snapshot = self._read_snapshot(window)
+        item = (
+            self._plan_item(planned.entry, snapshot.activities)
+            if planned.entry
+            else None
         )
+        if item is None:
+            planned.status = "skipped"
+            planned.error = ProposalError(
+                STATUS_CONFLICT, "changed", "the timeline changed; nothing was done"
+            )
+            return
+        items[index] = item
+        if item.error:
+            return
+        self._ensure_write_budget(
+            min(TRIM_EXTRA_SECONDS * len(item.parts), MAX_TRIM_EXTRA_SECONDS)
+        )
+        target = item.target
+        if item.parts:
+            item.trim_id = self.audit.append(
+                NewEntry(
+                    key_role=role,
+                    action=ACTION_TRIM,
+                    request={"parts": [p.request.raw for p in item.parts]},
+                    result="pending",
+                    activity_id=target.activity_id,
+                    name=target.name,
+                    start_wall=target.start,
+                    end_wall=target.end,
+                )
+            )
+        # If this fails, the open trim is checked by the next cleanup.
+        self._delete_owned(target.activity_id, role=role, read=(window, snapshot))
+        item.status = "pending"
+        self._create_parts(item, role=role)
+
+    def _resume_trim(self, item: CleanupItem, *, role: str) -> None:
+        target = item.target
+        activities = self._read(self._window(target.start, target.end))
+        if any(a.activity_id == target.activity_id for a in activities):
+            # The delete never happened: plan it again like any other proposal.
+            item.status = "skipped"
+            self._close_trim(item, role=role, result="not_deleted")
+            return
+        self._create_parts(item, role=role)
+
+    def _create_parts(self, item: CleanupItem, *, role: str) -> None:
+        for part in item.parts:
+            try:
+                self._create_part(item, part, role=role)
+            except WriteBudgetError:
+                raise
+            except ProposalError as e:
+                if e.status != STATUS_CONFLICT:
+                    raise  # the trim stays open
+                # Refused by the rules: trying again would not help. Report it,
+                # so that the caller can decide.
+                part.error = item.error = e
+            part.settled = True
+            self.audit.append(
+                NewEntry(
+                    key_role=role,
+                    action=ACTION_TRIM_PART,
+                    request={"part": part.number},
+                    result=part.error.code if part.error else RESULT_SUCCESS,
+                    intent_id=item.trim_id,
+                )
+            )
+        if item.parts or item.resumed:
+            self._close_trim(item, role=role, result=RESULT_SUCCESS)
+        item.status = "failed" if item.error else "done"
+
+    def _close_trim(self, item: CleanupItem, *, role: str, result: str) -> None:
+        self.audit.append(
+            NewEntry(
+                key_role=role,
+                action=ACTION_TRIM_CLOSED,
+                request={"activityId": item.target.activity_id},
+                result=result,
+                intent_id=item.trim_id,
+            )
+        )
+
+    def _create_part(self, item: CleanupItem, part: TrimPart, *, role: str) -> None:
+        """Create a free part, again if ManicTime refused it unchanged.
+
+        ManicTime answers 4xx if the timeline changed since it was read, for
+        example because the desktop client synced.
+        """
+        self._check_part_allowed(part.request)
+        for attempt in range(1, TRIM_ATTEMPTS + 1):
+            requests = [part.request]
+            if item.resumed or attempt > 1:
+                requests = self._still_free(part.request)
+            try:
+                for request in requests:
+                    part.created.append(self._create_again(item, request, role=role))
+            except WriteBudgetError:
+                raise
+            except ProposalError as e:
+                rejected = e.code == "upstream_error" and (
+                    STATUS_BAD_REQUEST <= (e.upstream_status or 0) < HTTP_SERVER_ERROR
+                )
+                if not rejected or attempt == TRIM_ATTEMPTS:
+                    raise
+            else:
+                return
+
+    def _create_again(
+        self, item: CleanupItem, request: ProposalRequest, *, role: str
+    ) -> dict:
+        # "/" cannot occur in a client's Idempotency-Key.
+        key = f"cleanup/{item.trim_id}/{uuid.uuid4().hex}"
+        try:
+            return self._create_locked(request, key, role=role, dry_run=False).body
+        except ProposalError as e:
+            self._audit_refusal(request.raw, key, e, role=role, action="create")
+            raise
+
+    def _still_free(self, request: ProposalRequest) -> list[ProposalRequest]:
+        """The part without what has been tagged or proposed in the meantime."""
+        start, end = request.start_wall, request.end_wall
+        taken = [
+            a
+            for a in self._read(self._window(start, end))
+            if a.start < a.end
+            and a.overlaps(start, end)
+            and _tag_names([a.name]) & {request.client, request.name}
+        ]
+        return [
+            self._part_request(request.raw, request.name, lo, hi)
+            for lo, hi in free_ranges(start, end, taken)
+        ]
 
     # -------------------------------------------------------------------- list
 
@@ -2106,7 +2394,62 @@ class ProposedTagService:
                 }
             )
         items.sort(key=lambda item: (item["start"], item["activityId"]))
-        return {"proposedTags": items}
+        return {
+            "proposedTags": items,
+            # Interrupted trims; any cleanup request finishes them.
+            "pendingTrims": len(self.audit.open_trims()),
+        }
+
+
+def _busy() -> ProposalError:
+    return ProposalError(
+        STATUS_SERVICE_UNAVAILABLE,
+        "busy",
+        "another write is in progress; nothing was done, try again shortly",
+    )
+
+
+def _whole_seconds_inside(start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    """Round a range to whole seconds without extending it."""
+    lo = start.replace(microsecond=0)
+    if lo < start:
+        lo += timedelta(seconds=1)
+    return lo, end.replace(microsecond=0)
+
+
+def _planned_part(part: TrimPart) -> TagActivity:
+    request = part.request
+    return TagActivity("(planned)", request.name, request.start_wall, request.end_wall)
+
+
+def _planned_parts(item: CleanupItem) -> list[TagActivity]:
+    return [_planned_part(part) for part in item.parts]
+
+
+def _merge_windows(
+    windows: list[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+    merged: list[tuple[datetime, datetime]] = []
+    for lo, hi in sorted(windows):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _out_of_time(body: dict, error: ProposalError, *, progress: bool) -> Result:
+    """207 if repeating the request gets further, otherwise an error."""
+    if not progress:
+        raise ProposalError(
+            error.status,
+            error.code,
+            "ManicTime responds too slowly: nothing was written before the time "
+            "ran out; use a smaller request",
+            extra=body,
+        ) from error
+    detail = "out of time before everything was done; repeat the request to continue"
+    return Result(STATUS_MULTI, {**body, "detail": detail})
 
 
 def _batch_json(items: list[BatchItem], *, complete: bool) -> dict:
