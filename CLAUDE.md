@@ -104,7 +104,7 @@ docker-compose.override.yml # Dev overrides (volume mounts, dev squid config)
 | `WRITE_ENABLED` | Kill switch for proposed-tag writes (default: `false`) |
 | `PROPOSE_API_KEY` | Key for the propose role; must differ from `API_KEY`; writes are disabled if unset |
 | `TAGS_TIMELINE_KEY` | The only writable timeline; must be a `ManicTime/Tags` timeline |
-| `PROPOSED_CLIENTS` | Allowlist of client tag names (comma-separated); each must exist in `/api/tags` or have been used on the Tags timeline in the last 90 days (ManicTime's tag list can be empty) |
+| `PROPOSED_CLIENTS` | Allowlist of client tag names (comma-separated); each must exist in `/api/tags`, or, only if that list is empty, have been used on the Tags timeline in the last 90 days. One client that fails this disables all proposed-tag writes and deletes (a passed check is kept until restart), so remove dormant clients |
 | `PROPOSED_SUFFIX` | Proposal marker (default: `-proposed`); changing it orphans existing proposals |
 | `PROPOSED_MAX_MINUTES` / `PROPOSED_MAX_AGE_DAYS` / `PROPOSED_DAY_QUOTA_MINUTES` | Limits (defaults: 120 / 14 / 60) |
 | `DAY_BOUNDARY_HOUR` | Start of the local day for the quota (default: 4) |

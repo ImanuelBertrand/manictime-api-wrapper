@@ -95,8 +95,8 @@ CONTEXT_MARGIN = timedelta(minutes=30)
 # Integrity check: only changes to activities overlapping the proposal +- this
 # margin count as damage. The wider read window is still read (quota, overlap).
 NEAR_MARGIN = timedelta(minutes=60)
-# Allowlisted clients missing from ManicTime's tag combination list (which can
-# be empty) must have been used on the Tags timeline within this period.
+# If ManicTime's tag combination list is empty, allowlisted clients must have
+# been used on the Tags timeline within this period.
 CLIENT_LOOKBACK = timedelta(days=90)
 # The clearance band must stay inside READ_MARGIN so the pre-read covers it.
 MAX_CLEARANCE_MINUTES = 720
@@ -555,18 +555,22 @@ class ProposedTagService:
 
     def _check_clients(self, payload: object) -> str | None:
         combos = payload.get("tagCombinations") if isinstance(payload, dict) else None
-        known = _tag_names(combos if isinstance(combos, list) else [])
+        if not isinstance(combos, list):
+            return "unexpected tag list response"
+        if combos:
+            # A populated list is authoritative: a renamed or retired client
+            # must not be accepted because of its old activities.
+            known, where = _tag_names(combos), "tags"
+        else:
+            # The list can be empty although the tags are in use.
+            known = self._recently_used_tags()
+            where = (
+                f"the last {CLIENT_LOOKBACK.days} days of the Tags timeline "
+                "(the tag list is empty)"
+            )
         missing = [c for c in self.settings.clients if c not in known]
         if missing:
-            # The combination list can be empty although the tags are in use.
-            used = self._recently_used_tags()
-            missing = [c for c in missing if c not in used]
-        if missing:
-            return (
-                "allowlisted clients not found in tags or in the last "
-                f"{CLIENT_LOOKBACK.days} days of the Tags timeline: "
-                f"{', '.join(missing)}"
-            )
+            return f"allowlisted clients not found in {where}: {', '.join(missing)}"
         return None
 
     def _recently_used_tags(self) -> set[str]:

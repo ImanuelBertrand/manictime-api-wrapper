@@ -607,8 +607,8 @@ class TestAccess:
         assert response.status_code == 403
 
     def test_client_missing_from_tags_disables_writes(self, client, fake):
+        # RidersDeal is on the timeline, but a populated list is authoritative.
         fake.tags = ["Sarto"]
-        fake.activities.clear()
         response = propose(client)
         assert response.status_code == 403
         assert response.json["error"] == "writes_disabled"
@@ -627,7 +627,7 @@ class TestAccess:
             ("Sarto2, :billable", "2026-11-20"),
             ("sarto", "2026-11-20"),
             ("Sarto-proposed", "2026-11-20"),
-            ("Sarto, :billable", "2026-08-01"),  # older than CLIENT_LOOKBACK
+            ("Sarto, :billable", "2026-08-01"),  # older than the lookback
         ],
     )
     def test_fallback_needs_exact_recent_tag(self, client, fake, name, day):
@@ -652,6 +652,54 @@ class TestAccess:
         assert "allowlist check failed" in response.json["detail"]
         health = client.get("/health?deep=true").json
         assert health["writes"]["reason"] == "upstream_check_failed"
+        assert creates(fake) == []
+
+    @pytest.mark.parametrize(
+        ("start", "end", "status"),
+        [
+            # NOW is 2026-11-30 12:00 local time; 90 days earlier is 09-01 12:00.
+            ("2026-09-01T11:00:00", "2026-09-01T12:01:00", 201),
+            ("2026-09-01T11:00:00", "2026-09-01T12:00:00", 403),
+        ],
+    )
+    def test_fallback_lookback_is_90_local_days(self, client, fake, start, end, status):
+        fake.tags = []
+        fake.add("Sarto, :billable", start, end)
+        assert propose(client).status_code == status
+
+    def test_fallback_read_gets_the_operation_deadline(self, client, fake):
+        original = fake.get_activities
+        deadlines = []
+
+        def recording(*args, **kw):
+            deadlines.append(kw.get("deadline"))
+            return original(*args, **kw)
+
+        fake.tags = []  # Sarto is nowhere, so only the fallback read happens
+        fake.get_activities = recording
+        assert propose(client).status_code == 403
+        assert len(deadlines) == 1
+        assert deadlines[0] is not None
+
+    def test_malformed_timeline_in_fallback_disables_writes(self, client, fake):
+        fake.tags = []
+        fake.get_activities = lambda *_, **__: {
+            "entities": [{"entityType": "mystery", "entityId": 1}]
+        }
+        response = propose(client)
+        assert response.status_code == 403
+        assert "unknown entity type" in response.json["detail"]
+        assert creates(fake) == []
+
+    @pytest.mark.parametrize(
+        "payload", [{"error": "x"}, {"tagCombinations": None}, [], None]
+    )
+    def test_malformed_tag_list_is_not_an_empty_one(self, client, fake, payload):
+        fake.add("Sarto, :billable", "2026-11-20T09:00:00", "2026-11-20T10:00:00")
+        fake.get_tag_combinations = lambda **_: payload
+        response = propose(client)
+        assert response.status_code == 403
+        assert "unexpected tag list response" in response.json["detail"]
         assert creates(fake) == []
 
     def test_complete_tag_list_needs_no_timeline_read(self, client, fake):
@@ -1088,7 +1136,6 @@ class TestFindings:
             monkeypatch.setenv("PROPOSED_CLIENTS", "")
         if variant == "upstream":
             fake.tags = ["Sarto"]
-            fake.activities.clear()
         if variant == "read_key":
             headers = READ
         application = make_app(fake)
@@ -1143,7 +1190,6 @@ class TestFindings:
 
         fake.get_timelines = counting
         fake.tags = ["Sarto"]
-        fake.activities.clear()
         for _ in range(3):
             client.get("/health?deep=true")
         assert len(calls) == 1
