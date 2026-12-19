@@ -20,6 +20,28 @@ def _write_limit() -> str:
 # shared ingress every client has the same address.
 write_limit = limiter.shared_limit(_write_limit, scope="proposed-writes")
 
+# 20 proposals with 500-character reasons, escaped as \\uXXXX, stay below this.
+MAX_BATCH_BYTES = 128 * 1024
+
+
+def _batch_body() -> object:
+    request.max_content_length = MAX_BATCH_BYTES
+    return request.get_json(silent=True)
+
+
+def _batch_cost() -> int:
+    """Every proposal counts as one write; an oversized batch is refused later."""
+    body = _batch_body()
+    proposals = body.get("proposals") if isinstance(body, dict) else None
+    size = len(proposals) if isinstance(proposals, list) else 1
+    return max(1, min(size, _service().max_batch_size))
+
+
+# The same budget as write_limit: scope and limit are identical.
+batch_limit = limiter.shared_limit(
+    _write_limit, scope="proposed-writes", cost=_batch_cost
+)
+
 
 def _service() -> ProposedTagService:
     return current_app.extensions["proposed_tags"]
@@ -71,6 +93,18 @@ def create_proposed_tag():
     if result.replayed:
         response.headers["Idempotent-Replayed"] = "true"
     return response
+
+
+@bp.post("/api/proposed-tags/batch")
+@require_role(ROLE_PROPOSE)
+@batch_limit
+def create_proposed_tags_batch():
+    result = _service().create_batch(
+        _batch_body(),
+        role=g.api_role,
+        dry_run=request.args.get("dryRun", "").lower() == "true",
+    )
+    return jsonify(result.body), result.status
 
 
 @bp.delete("/api/proposed-tags/<activity_id>")

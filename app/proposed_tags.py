@@ -114,7 +114,11 @@ UPSTREAM_RETRY_SECONDS = 60.0
 OPERATION_BUDGET_SECONDS = 80.0
 POST_WRITE_RESERVE_SECONDS = 50.0
 CREATE_FIELDS = frozenset({"client", "start", "end", "reason", "source"})
+# One batch runs under a single operation deadline; what does not fit is
+# reported as not attempted.
+MAX_BATCH_SIZE = 20
 
+STATUS_MULTI = 207
 STATUS_BAD_REQUEST = 400
 STATUS_FORBIDDEN = 403
 STATUS_NOT_FOUND = 404
@@ -150,6 +154,10 @@ class ProposalError(Exception):
             "conflicts": self.conflicts,
             **self.extra,
         }
+
+
+class WriteBudgetError(ProposalError):
+    """Too little time left to verify another write; nothing was sent."""
 
 
 def _bool_env(value: str | None) -> bool:
@@ -310,6 +318,38 @@ class Result:
     status: int
     body: dict
     replayed: bool = False
+
+
+@dataclass
+class BatchItem:
+    """One proposal of a batch and what became of it."""
+
+    index: int
+    body: object
+    key: str | None
+    request: ProposalRequest | None = None
+    status: str = "not_attempted"
+    body_out: dict = field(default_factory=dict)
+    error: ProposalError | None = None
+
+    def refuse(self, error: ProposalError, status: str = "refused") -> None:
+        self.status, self.error = status, error
+
+    def accept(self, status: str, response: dict) -> None:
+        """Keep the result without the timeline context, to stay compact."""
+        self.status = status
+        self.body_out = {
+            k: v for k, v in response.items() if k not in {"before", "after"}
+        }
+
+    def to_json(self) -> dict:
+        return {
+            "index": self.index,
+            "idempotencyKey": self.key,
+            "status": self.status,
+            **self.body_out,
+            **(self.error.to_json() if self.error else {}),
+        }
 
 
 def added_activities(
@@ -751,7 +791,7 @@ class ProposedTagService:
         deadline = _DEADLINE.get()
         remaining = None if deadline is None else deadline - monotonic_clock.monotonic()
         if remaining is not None and remaining < POST_WRITE_RESERVE_SECONDS:
-            raise ProposalError(
+            raise WriteBudgetError(
                 STATUS_BAD_GATEWAY,
                 "upstream_error",
                 "ManicTime responds too slowly to verify a write in time; "
@@ -988,17 +1028,45 @@ class ProposedTagService:
                 self._locked_preflight(dry_run=dry_run)
                 return self._create_locked(request, key, role=role, dry_run=dry_run)
         except ProposalError as e:
-            self.audit.append(
-                NewEntry(
-                    key_role=role,
-                    action=action,
-                    request=raw,
-                    result=e.code,
-                    idempotency_key=idempotency_key,
-                    upstream_status=e.upstream_status,
-                )
-            )
+            self._audit_refusal(raw, idempotency_key, e, role=role, action=action)
             raise
+
+    def _audit_refusal(
+        self,
+        raw: dict,
+        key: str | None,
+        error: ProposalError,
+        *,
+        role: str,
+        action: str,
+    ) -> None:
+        self.audit.append(
+            NewEntry(
+                key_role=role,
+                action=action,
+                request=raw,
+                result=error.code,
+                idempotency_key=key,
+                upstream_status=error.upstream_status,
+            )
+        )
+
+    def _fit(
+        self, request: ProposalRequest, activities: list[TagActivity]
+    ) -> tuple[ProposalRequest, list[TagActivity]]:
+        """Check the request against the timeline: overlap rules and quota.
+
+        Returns the request, cut if overlaps are allowed, and the activities in
+        the window its read-back will cover.
+        """
+        if self.settings.allow_overlap:
+            request = self._cut_to_free_time(request, activities)
+        else:
+            self._check_overlap(request, activities)
+        window = self._window(request.start_wall, request.end_wall)
+        before = [a for a in activities if a.overlaps(*window)]
+        self._check_quota(request, before)
+        return request, before
 
     def _create_locked(
         self, request: ProposalRequest, key: str, *, role: str, dry_run: bool
@@ -1010,15 +1078,7 @@ class ProposedTagService:
         window = self._window(request.start_wall, request.end_wall)
         snapshot = self._read_snapshot(window)
         last_change_id = _require_change_id(snapshot)
-        before = snapshot.activities
-        if self.settings.allow_overlap:
-            request = self._cut_to_free_time(request, before)
-            # The read-back covers the window of the cut range.
-            window = self._window(request.start_wall, request.end_wall)
-            before = [a for a in before if a.overlaps(*window)]
-        else:
-            self._check_overlap(request, before)
-        self._check_quota(request, before)
+        request, before = self._fit(request, snapshot.activities)
         if dry_run:
             planned = TagActivity(
                 "(planned)", request.name, request.start_wall, request.end_wall
@@ -1049,6 +1109,186 @@ class ProposedTagService:
                 before=before,
                 last_change_id=last_change_id,
             )
+
+    # ------------------------------------------------------------------- batch
+
+    @property
+    def max_batch_size(self) -> int:
+        """A batch must also fit into the write rate limit."""
+        return max(1, min(MAX_BATCH_SIZE, self.settings.writes_per_minute))
+
+    def create_batch(self, body: object, *, role: str, dry_run: bool) -> Result:
+        """Check all proposals first, then write them one at a time.
+
+        Nothing is written if any proposal is refused. Every write takes the
+        same path as a single create, including a fresh read and the read-back;
+        the first failure stops the batch.
+        """
+        with self._operation():
+            self.require_writes(dry_run=dry_run)
+            items = self._batch_items(body)
+            with self._write_lock():
+                self._locked_preflight(dry_run=dry_run)
+                self._plan_batch(items, role=role, dry_run=dry_run)
+                if dry_run:
+                    return Result(200, _batch_json(items, complete=True))
+                return self._write_batch(items, role=role)
+
+    def _batch_items(self, body: object) -> list[BatchItem]:
+        proposals = body.get("proposals") if isinstance(body, dict) else None
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"proposals"}
+            or not isinstance(proposals, list)
+            or not 1 <= len(proposals) <= self.max_batch_size
+        ):
+            raise ProposalError(
+                STATUS_BAD_REQUEST,
+                "invalid_request",
+                'body must be {"proposals": [...]} with 1-'
+                f"{self.max_batch_size} proposals",
+            )
+        items = []
+        for index, proposal in enumerate(proposals):
+            if not isinstance(proposal, dict):
+                items.append(BatchItem(index, proposal, None))
+                continue
+            key = proposal.get("idempotencyKey")
+            rest = {k: v for k, v in proposal.items() if k != "idempotencyKey"}
+            items.append(BatchItem(index, rest, key if isinstance(key, str) else None))
+        return items
+
+    def _validate_item(self, item: BatchItem, seen: set[str]) -> None:
+        key = self.validate_idempotency_key(item.key)
+        if key in seen:
+            raise ProposalError(
+                STATUS_BAD_REQUEST,
+                "invalid_request",
+                "idempotencyKey is used twice in this batch",
+            )
+        seen.add(key)
+        item.request = self._validate_create(item.body)
+        replay = self.audit.find_idempotent_create(key)
+        if replay is not None:
+            item.accept("existing", self._replay(replay, item.request).body)
+
+    def _plan_batch(self, items: list[BatchItem], *, role: str, dry_run: bool) -> None:
+        """Check every proposal against the timeline and the ones before it."""
+        seen: set[str] = set()
+        for item in items:
+            try:
+                self._validate_item(item, seen)
+            except ProposalError as e:
+                item.refuse(e)
+        todo = [
+            (item, item.request)
+            for item in items
+            if item.request is not None and item.status == "not_attempted"
+        ]
+        self._plan_on_timeline(todo)
+
+        action = "dry_run" if dry_run else "create"
+        refused = 0
+        for item in items:
+            if item.error is None:
+                continue
+            refused += 1
+            raw = item.body if isinstance(item.body, dict) else {"_invalid_body": True}
+            self._audit_refusal(raw, item.key, item.error, role=role, action=action)
+        if refused:
+            raise ProposalError(
+                STATUS_CONFLICT,
+                "batch_refused",
+                f"{refused} of {len(items)} proposals were refused; "
+                "nothing was written",
+                extra=_batch_json(items, complete=False),
+            )
+        if dry_run:
+            for item, request in todo:
+                self.audit.append(
+                    self._entry(request, role=role, key=item.key, action=action)
+                )
+
+    def _plan_on_timeline(self, todo: list[tuple[BatchItem, ProposalRequest]]) -> None:
+        activities = self._read_windows(
+            [self._window(r.start_wall, r.end_wall) for _, r in todo]
+        )
+        for item, request in todo:
+            window = self._window(request.start_wall, request.end_wall)
+            try:
+                fitted, _ = self._fit(
+                    request, [a for a in activities if a.overlaps(*window)]
+                )
+            except ProposalError as e:
+                item.refuse(e)
+                continue
+            planned = TagActivity(
+                f"(planned {item.index})",
+                fitted.name,
+                fitted.start_wall,
+                fitted.end_wall,
+            )
+            activities.append(planned)
+            times = planned.to_json(self.settings.tz)
+            del times["activityId"]
+            item.accept("planned", times)
+
+    def _read_windows(
+        self, windows: list[tuple[datetime, datetime]]
+    ) -> list[TagActivity]:
+        """Activities in all windows, with one read per group that overlaps."""
+        merged: list[tuple[datetime, datetime]] = []
+        for lo, hi in sorted(windows):
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        # An activity reaching into two groups is read twice.
+        by_id = {a.activity_id: a for window in merged for a in self._read(window)}
+        return list(by_id.values())
+
+    def _write_batch(self, items: list[BatchItem], *, role: str) -> Result:
+        todo = [item for item in items if item.status == "planned"]
+        for item in todo:
+            item.status, item.body_out = "not_attempted", {}
+        for item in todo:
+            if item.request is None or item.key is None:  # pragma: no cover
+                msg = "planned item without request"
+                raise RuntimeError(msg)
+            try:
+                self._ensure_write_budget()
+                self._locked_preflight(dry_run=False)
+                result = self._create_locked(
+                    item.request, item.key, role=role, dry_run=False
+                )
+            except WriteBudgetError:
+                # Nothing was sent for this one; a resend continues here.
+                return Result(
+                    STATUS_MULTI,
+                    {
+                        **_batch_json(items, complete=False),
+                        "detail": "out of time before all proposals were written; "
+                        "resend the same batch to continue, or use smaller batches",
+                    },
+                )
+            except ProposalError as e:
+                item.refuse(
+                    ProposalError(
+                        e.status,
+                        e.code,
+                        e.detail,
+                        conflicts=e.conflicts,
+                        extra=e.extra,
+                    ),
+                    "failed",
+                )
+                self._audit_refusal(
+                    item.request.raw, item.key, e, role=role, action="create"
+                )
+                e.extra = {**e.extra, **_batch_json(items, complete=False)}
+                raise
+            item.accept("created", result.body)
+        return Result(201 if todo else 200, _batch_json(items, complete=True))
 
     def _replay(self, entry: AuditEntry, request: ProposalRequest) -> Result:
         # Compare with the range that was requested: the stored one may be cut.
@@ -1700,6 +1940,10 @@ class ProposedTagService:
             )
         items.sort(key=lambda item: (item["start"], item["activityId"]))
         return {"proposedTags": items}
+
+
+def _batch_json(items: list[BatchItem], *, complete: bool) -> dict:
+    return {"complete": complete, "results": [item.to_json() for item in items]}
 
 
 def _affected_range(

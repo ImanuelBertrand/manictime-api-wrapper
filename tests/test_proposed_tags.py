@@ -10,6 +10,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -1043,6 +1044,269 @@ class TestNearWindow:
         assert response.status_code == 200
         fake.delete_activity = original
         assert propose(client, key="k2", **LATER).status_code == 201
+
+
+def item(key, start, end, **overrides):
+    return {
+        "idempotencyKey": key,
+        "client": "RidersDeal",
+        "start": f"2026-11-23T{start}+01:00",
+        "end": f"2026-11-23T{end}+01:00",
+        "reason": "batch test",
+        **overrides,
+    }
+
+
+def send_batch(http, *items, headers=PROPOSE, dry_run=False):
+    url = "/api/proposed-tags/batch" + ("?dryRun=true" if dry_run else "")
+    return http.post(url, json={"proposals": list(items)}, headers=headers)
+
+
+def statuses(response):
+    return [r["status"] for r in response.json["results"]]
+
+
+class TestBatch:
+    A = item("a", "15:00:00", "15:10:00")
+    B = item("b", "15:10:00", "15:20:00", client="Sarto")
+    C = item("c", "16:00:00", "16:10:05")
+
+    @pytest.fixture
+    def overlapping(self, env, fake, monkeypatch):
+        monkeypatch.setenv("PROPOSED_ALLOW_OVERLAP", "true")
+        return make_app(fake).test_client()
+
+    def test_creates_in_order_and_resend_changes_nothing(self, client, fake):
+        response = send_batch(client, self.A, self.B, self.C)
+        assert response.status_code == 201, response.json
+        assert response.json["complete"] is True
+        assert statuses(response) == ["created"] * 3
+        assert [c[2:] for c in creates(fake)] == [
+            ("RidersDeal-proposed", "2026-11-23T15:00:00+00:00", 600),
+            ("Sarto-proposed", "2026-11-23T15:10:00+00:00", 600),
+            ("RidersDeal-proposed", "2026-11-23T16:00:00+00:00", 605),
+        ]
+        first = response.json["results"][0]
+        assert first["index"] == 0
+        assert first["idempotencyKey"] == "a"
+        assert first["tag"] == "RidersDeal-proposed"
+        assert int(first["activityId"]) in fake.activities
+        assert "before" not in first
+
+        again = send_batch(client, self.A, self.B, self.C)
+        assert again.status_code == 200
+        assert statuses(again) == ["existing"] * 3
+        assert again.json["results"][0]["activityId"] == first["activityId"]
+        assert len(creates(fake)) == 3
+
+    def test_keys_are_shared_with_single_creates(self, client, fake):
+        single = {k: v for k, v in self.A.items() if k != "idempotencyKey"}
+        created = client.post(
+            "/api/proposed-tags",
+            json=single,
+            headers={**PROPOSE, "Idempotency-Key": "a"},
+        )
+        assert created.status_code == 201
+        response = send_batch(client, self.A, self.B)
+        assert response.status_code == 201
+        assert statuses(response) == ["existing", "created"]
+        assert len(creates(fake)) == 2
+
+    def test_any_refusal_writes_nothing_and_lists_every_problem(self, client, fake):
+        response = send_batch(
+            client,
+            self.A,
+            item("x1", "14:00:00", "14:10:00"),
+            item("x2", "17:00:00", "17:10:00", client="Nobody"),
+            item("x3", "17:00:00", "17:10:00", reason=""),
+            item("a", "17:00:00", "17:10:00"),
+            item(None, "17:00:00", "17:10:00"),
+            item("x4", "17:00:00", "17:10:00", extra=1),
+            "nonsense",
+        )
+        assert response.status_code == 409
+        assert response.json["error"] == "batch_refused"
+        assert response.json["complete"] is False
+        results = response.json["results"]
+        assert statuses(response) == ["planned"] + ["refused"] * 7
+        assert [r["error"] for r in results[1:]] == [
+            "overlap",
+            "tag_not_allowed",
+            "reason_required",
+            "invalid_request",
+            "idempotency_key_required",
+            "invalid_request",
+            "idempotency_key_required",
+        ]
+        assert results[1]["conflicts"][0]["tag"] == "RidersDeal, :billable"
+        assert fake.calls == []
+        # The refused batch used up no key.
+        assert send_batch(client, self.A).status_code == 201
+
+    def test_proposals_are_checked_against_each_other(self, client, fake):
+        overlap = send_batch(client, self.A, item("x", "15:09:59", "15:20:00"))
+        assert statuses(overlap) == ["planned", "refused"]
+        conflict = overlap.json["results"][1]["conflicts"][0]
+        assert conflict["activityId"] == "(planned 0)"
+        quota = send_batch(
+            client,
+            item("q1", "15:00:00", "15:40:00"),
+            item("q2", "16:00:00", "16:21:00", client="Sarto"),
+        )
+        assert quota.json["results"][1]["error"] == "day_quota"
+        assert fake.calls == []
+
+    def test_clearance_applies_within_a_batch(self, env, fake, monkeypatch):
+        monkeypatch.delenv("PROPOSED_CLEARANCE_MINUTES")
+        http = make_app(fake).test_client()
+        response = send_batch(
+            http, item("a", "17:00:00", "17:10:00"), item("b", "18:00:00", "18:10:00")
+        )
+        assert statuses(response) == ["planned", "refused"]
+
+    def test_dry_run_matches_the_real_run(self, overlapping, fake):
+        fake.activities[fake.user_tag]["end"] = wall("2026-11-23T14:48:27")
+        batch = [
+            item("a", "14:40:00", "15:00:00"),
+            item("b", "14:50:00", "15:10:00"),  # cut where "a" ends
+            item("c", "14:00:00", "14:10:00", client="Sarto"),
+        ]
+        dry = send_batch(overlapping, *batch, dry_run=True)
+        assert dry.status_code == 200, dry.json
+        assert statuses(dry) == ["planned"] * 3
+        assert fake.calls == []
+        real = send_batch(overlapping, *batch)
+        assert real.status_code == 201, real.json
+
+        def times(response):
+            return [(r["start"], r["end"]) for r in response.json["results"]]
+
+        assert times(dry) == times(real)
+        assert times(real)[:2] == [
+            ("2026-11-23T14:48:27+01:00", "2026-11-23T15:00:00+01:00"),
+            ("2026-11-23T15:00:00+01:00", "2026-11-23T15:10:00+01:00"),
+        ]
+
+    def test_distant_days_are_checked(self, client, fake):
+        fake.add("Sarto", "2026-11-18T10:00:00", "2026-11-18T11:00:00")
+        far = item("far", "15:00:00", "15:10:00")
+        far |= {
+            "start": "2026-11-18T10:30:00+01:00",
+            "end": "2026-11-18T10:40:00+01:00",
+        }
+        response = send_batch(client, self.A, far)
+        assert statuses(response) == ["planned", "refused"]
+        assert response.json["results"][1]["conflicts"][0]["tag"] == "Sarto"
+
+    def test_failure_stops_the_batch_and_resend_continues(self, client, fake):
+        def misplace_second(upstream, _new_id):
+            upstream.shift_create = timedelta(
+                minutes=0 if len(creates(upstream)) != 1 else 30
+            )
+
+        fake.on_create = misplace_second
+        response = send_batch(client, self.A, self.B, self.C)
+        assert response.status_code == 502
+        assert response.json["error"] == "integrity_rollback"
+        assert response.json["complete"] is False
+        assert statuses(response) == ["created", "failed", "not_attempted"]
+        assert response.json["results"][1]["error"] == "integrity_rollback"
+        assert "results" not in response.json["results"][1]
+        names = [a["name"] for a in fake.activities.values()]
+        assert names == ["RidersDeal, :billable", "RidersDeal-proposed"]
+
+        fake.on_create = None
+        fake.shift_create = timedelta()
+        again = send_batch(client, self.A, self.B, self.C)
+        assert again.status_code == 201
+        assert statuses(again) == ["existing", "created", "created"]
+
+    def test_damage_locks_writes_and_stops_the_batch(self, client, fake):
+        def trim(upstream, _new_id):
+            upstream.activities[upstream.user_tag]["end"] = wall("2026-11-23T14:40")
+
+        fake.on_create = trim
+        response = send_batch(client, self.A, self.B)
+        assert response.status_code == 502
+        assert response.json["error"] == "rollback_failed"
+        assert statuses(response) == ["failed", "not_attempted"]
+        assert len(creates(fake)) == 1
+        assert send_batch(client, self.B).json["error"] == "writes_disabled"
+
+    def test_lock_set_during_the_batch_stops_it(self, app, client, fake):
+        fake.on_create = lambda *_: lock_flag(app).write_text("{}")
+        response = send_batch(client, self.A, self.B)
+        assert response.status_code == 403
+        assert statuses(response) == ["created", "failed"]
+        assert len(creates(fake)) == 1
+
+    def test_out_of_time_reports_the_rest(self, client, fake, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(
+            proposed_tags,
+            "monotonic_clock",
+            SimpleNamespace(monotonic=lambda: clock[0]),
+        )
+
+        def slow(_upstream, _new_id):
+            clock[0] += 16
+
+        fake.on_create = slow  # 80 s budget, 50 s reserve: two writes fit
+        response = send_batch(client, self.A, self.B, self.C)
+        assert response.status_code == 207
+        assert response.json["complete"] is False
+        assert "resend" in response.json["detail"]
+        assert statuses(response) == ["created", "created", "not_attempted"]
+        again = send_batch(client, self.A, self.B, self.C)
+        assert again.status_code == 201
+        assert statuses(again) == ["existing", "existing", "created"]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            None,
+            [],
+            {},
+            {"proposals": []},
+            {"proposals": "x"},
+            {"proposals": [A], "dryRun": True},
+            {"proposals": [A] * 11},  # more than the rate limit of 10
+        ],
+    )
+    def test_invalid_body(self, client, fake, body):
+        response = client.post("/api/proposed-tags/batch", json=body, headers=PROPOSE)
+        assert response.status_code == 400
+        assert response.json["error"] == "invalid_request"
+        assert fake.calls == []
+
+    def test_full_batch_with_long_reasons(self, env, fake, monkeypatch):
+        monkeypatch.delenv("PROPOSED_WRITES_PER_MINUTE")
+        http = make_app(fake).test_client()
+        batch = [
+            item(f"k{i}", f"15:{i:02}:00", f"15:{i + 1:02}:00", reason="\u20ac" * 500)
+            for i in range(21)
+        ]
+        assert send_batch(http, *batch).status_code == 400
+        response = send_batch(http, *batch[:20])
+        assert response.status_code == 201, response.json
+        assert len(creates(fake)) == 20
+
+    def test_each_proposal_counts_as_a_write(self, client, fake):
+        batch = [item(f"k{i}", f"15:{i:02}:00", f"15:{i + 1:02}:00") for i in range(6)]
+        assert send_batch(client, *batch, dry_run=True).status_code == 200
+        # 6 of 10 used; single writes share the budget.
+        assert propose(client, key=None).status_code == 400
+        assert send_batch(client, *batch[:4]).status_code == 429
+        assert creates(fake) == []
+
+    def test_roles_and_kill_switch(self, env, fake, monkeypatch):
+        monkeypatch.setenv("WRITE_ENABLED", "false")
+        http = make_app(fake).test_client()
+        assert send_batch(http, self.A, headers=READ).status_code == 403
+        assert send_batch(http, self.A, headers={}).status_code == 401
+        assert send_batch(http, self.A).json["error"] == "writes_disabled"
+        assert send_batch(http, self.A, dry_run=True).status_code == 200
+        assert fake.calls == []
 
 
 class TestFreeRanges:

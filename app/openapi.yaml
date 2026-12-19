@@ -54,6 +54,7 @@ components:
             - not_owned
             - overlap
             - day_quota
+            - batch_refused
             - upstream_error
             - integrity_rollback
             - integrity_failed
@@ -165,6 +166,90 @@ components:
           description: Tag activities within ±30 min after the write (planned, on dry runs).
           items:
             $ref: "#/components/schemas/TagActivity"
+
+    BatchCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        proposals:
+          type: array
+          minItems: 1
+          maxItems: 20
+          description: >
+            At most 20, or PROPOSED_WRITES_PER_MINUTE if that is lower. Each
+            item is a ProposalCreate plus its own idempotencyKey.
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              idempotencyKey:
+                type: string
+                pattern: "^[\\w.:-]{1,128}$"
+              client:
+                type: string
+              start:
+                type: string
+                format: date-time
+              end:
+                type: string
+                format: date-time
+              reason:
+                type: string
+                minLength: 1
+                maxLength: 500
+              source:
+                type: string
+                maxLength: 100
+            required: [idempotencyKey, client, start, end, reason]
+      required: [proposals]
+
+    BatchResult:
+      type: object
+      properties:
+        complete:
+          type: boolean
+          description: True if every proposal is created, existing or planned.
+        detail:
+          type: string
+          description: Present if the batch stopped early.
+        error:
+          type: string
+          description: Error code, on error responses only (see ProposalError).
+        results:
+          type: array
+          description: One entry per proposal, in request order.
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              idempotencyKey:
+                type: ["string", "null"]
+              status:
+                type: string
+                enum: [created, existing, planned, refused, failed, not_attempted]
+              activityId:
+                type: string
+              tag:
+                type: string
+              start:
+                type: string
+                format: date-time
+              end:
+                type: string
+                format: date-time
+              auditId:
+                type: integer
+              error:
+                type: string
+              detail:
+                type: string
+              conflicts:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TagActivity"
+            required: [index, idempotencyKey, status]
+      required: [complete, results]
 
     HealthResponse:
       type: object
@@ -622,6 +707,80 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProposalError"
+
+  /api/proposed-tags/batch:
+    post:
+      summary: Create several proposed tags
+      description: >
+        Requires the propose key. All proposals are checked first, against the
+        timeline and the ones before them; if any is refused, nothing is
+        written. They are then written one at a time with the same guarantees
+        as a single create, and the first failure stops the batch. Resending
+        the same batch continues it, since finished proposals are reported as
+        existing. Every proposal counts towards the write rate limit.
+      parameters:
+        - name: dryRun
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["true", "false"]
+          description: When "true", validates only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BatchCreate"
+      responses:
+        "200":
+          description: Dry run passed, or every proposal already existed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchResult"
+        "201":
+          description: Complete; at least one proposal was created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchResult"
+        "207":
+          description: Out of time; the rest is not_attempted, resend the same batch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchResult"
+        "400":
+          description: invalid_request (body shape or size; without results)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchResult"
+        "403":
+          description: role_forbidden or writes_disabled (with results if writes were locked during the batch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchResult"
+        "409":
+          description: batch_refused; nothing was written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchResult"
+        "502":
+          description: upstream_error, integrity_rollback or rollback_failed; with results if writing had started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchResult"
+        "401":
+          description: Missing or invalid API key
+        "429":
+          description: Write rate limit exceeded
+        "503":
+          description: audit_unavailable; resend the batch to see what was created
 
   /api/proposed-tags/{activity_id}:
     delete:
